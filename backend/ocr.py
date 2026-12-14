@@ -22,7 +22,7 @@ from statistics import median
 from typing import List, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 import profiles
 
@@ -31,6 +31,7 @@ MIN_CONF = 0.25           # ignore OCR boxes below this confidence
 SIDE_TOLERANCE = 0.12     # margin imbalance (x image width) needed to call a side by alignment
 LINE_GAP_RATIO = 0.8      # gap between lines (x line height) above which a new message starts
 COLOR_SAME = 30           # RGB distance under which two colours count as "the same"
+BOUNDARY_DIFF = 18        # pixel-probe RGB difference that indicates a gap between bubbles
 COLOR_SEPARATION = 45     # left/right bubble colours must differ this much before colour is trusted
 CENTER_BALANCE = 0.06     # lines with nearly equal margins ...
 CENTER_MAX_WIDTH = 0.70   # ... and narrower than this (x width) are centered chrome (timestamps, banners)
@@ -131,9 +132,36 @@ def bg_color(arr: np.ndarray, x0, y0, x1, y1):
     return tuple(float(v) for v in px[mask].mean(axis=0))
 
 
-TIME_ONLY = re.compile(r"^\W*\d{1,2}\s*:\s*\d{2}\s*([ap]\.?m\.?)?\W*$", re.I)
+def in_bubble(arr: np.ndarray, b: "Box") -> bool:
+    """Is this text inside a chat bubble? A bubble's colour differs from the screen edges on BOTH sides
+    of its row, whereas header bars, status bars and plain text match the edge colour."""
+    h, w, _ = arr.shape
+    y0, y1 = max(0, int(b.y0)), min(h, int(b.y1))
+    if y1 <= y0 or w < 8:
+        return False
+    left = np.median(arr[y0:y1, :3].reshape(-1, 3), axis=0)
+    right = np.median(arr[y0:y1, w - 3:].reshape(-1, 3), axis=0)
+    return color_dist(b.color, left) > COLOR_SAME and color_dist(b.color, right) > COLOR_SAME
+
+
+TIME_ONLY = re.compile(
+    r"^\W*(?:\d{1,2}\s*:\s*\d{2}\s*(?:[ap]\.?m\.?)?|\d{1,2}\s*\.\s*\d{2}\s*[ap]\.?m\.?)(?:\s*[vV√✓✔/\\|]{1,3})?\W*$",
+    re.I,
+)
 # trailing "10:42 PM" plus the OCR garbage WhatsApp's double tick turns into ("vv", "√", ...)
-TRAILING_TIME = re.compile(r"\s*\d{1,2}\s*:\s*\d{2}\s*(?:[ap]\.?m\.?)?(?:\s*[vV√✓✔/\\|]{1,3})?\s*$", re.I)
+TRAILING_TIME = re.compile(
+    r"\s*(?:\d{1,2}\s*:\s*\d{2}\s*(?:[ap]\.?m\.?)?|\d{1,2}\s*\.\s*\d{2}\s*[ap]\.?m\.?)(?:\s*[vV√✓✔/\\|]{1,3})?\s*$",
+    re.I,
+)
+TICK_ONLY = re.compile(r"^(?:[✓✔√]{1,3}|[vV]{2})$")
+STRAY_SYMBOLS = re.compile(r"[\ufffd©®™°¬¦§¶•◦■□▪▫▲▼◆◇★☆✓✔✕✖✗✘]+")
+
+
+def clean_text(text: str) -> str:
+    """Remove stray symbol artifacts left behind when OCR misreads emojis or UI icons."""
+    text = STRAY_SYMBOLS.sub(" ", text)
+    text = re.sub(r"(?:^\s*[|\\]+\s*|\s*[|\\]+\s*$)", " ", text)
+    return " ".join(text.split())
 
 
 # ---------- OCR ----------
@@ -213,13 +241,29 @@ def is_centered(line: Line, width: int) -> bool:
     return imbalance < CENTER_BALANCE * width and (line.x1 - line.x0) < CENTER_MAX_WIDTH * width
 
 
-def assign_sides(lines: List[Line], width: int) -> dict:
+def assign_sides(lines: List[Line], width: int, arr: Optional[np.ndarray] = None) -> dict:
     """Decide left/right for every line. Returns info about whether colour could be used."""
     n = len(lines)
     for l in lines:
         l.side = classify_side(l, width)
         l.source = "alignment" if l.side != "unknown" else ""
-    confident = [l.side for l in lines]          # what alignment alone decided
+
+    # A short wrapped line inside a multi-line bubble can look centered on its own;
+    # check alignment at the whole-bubble level so those lines stay "alignment"-confident.
+    if arr is not None and lines:
+        for cluster in _cluster_bubbles(lines, arr, width):
+            if len(cluster) > 1:
+                span = type("Span", (), {
+                    "x0": min(l.x0 for l in cluster),
+                    "x1": max(l.x1 for l in cluster),
+                })()
+                bubble_side = classify_side(span, width)
+                if bubble_side != "unknown":
+                    for l in cluster:
+                        l.side = bubble_side
+                        l.source = "alignment"
+
+    confident = [l.side for l in lines]          # what alignment decided
 
     lefts = [l for l in lines if l.side == "left"]
     rights = [l for l in lines if l.side == "right"]
@@ -279,11 +323,41 @@ def boundary_between(arr: np.ndarray, a: Line, b: Line) -> bool:
     xl, xr = max(0, xl), min(W, xr)
     if xr <= xl:
         return False
+    y_lo = max(0, int(a.y1) + 1, mid - 3)
+    y_hi = min(H, int(b.y0), mid + 4)
+    if y_hi <= y_lo:
+        y_lo, y_hi = max(0, mid - 2), min(H, mid + 3)
     ref = a.color
-    for y in range(mid - 2, mid + 3):
-        if 0 <= y < H and color_dist(np.median(arr[y, xl:xr], axis=0), ref) > COLOR_SAME:
+    for y in range(y_lo, y_hi):
+        if color_dist(np.median(arr[y, xl:xr], axis=0), ref) > BOUNDARY_DIFF:
             return True
     return False
+
+
+def _same_bubble(arr: np.ndarray, a: Line, b: Line, med_h: float, width: int) -> bool:
+    """True when two consecutive lines sit inside the same physical chat bubble."""
+    if color_dist(a.color, b.color) >= COLOR_SAME:
+        return False
+    if (b.y0 - a.y1) >= LINE_GAP_RATIO * med_h:
+        return False
+    if boundary_between(arr, a, b):
+        return False
+    if min(a.x1, b.x1) <= max(a.x0, b.x0):
+        return False
+    return abs(a.x0 - b.x0) < 0.08 * width or abs(a.x1 - b.x1) < 0.08 * width
+
+
+def _cluster_bubbles(lines: List[Line], arr: np.ndarray, width: int) -> List[List[Line]]:
+    if not lines:
+        return []
+    med_h = median(l.h for l in lines)
+    clusters: List[List[Line]] = []
+    for l in lines:
+        if clusters and _same_bubble(arr, clusters[-1][-1], l, med_h, width):
+            clusters[-1].append(l)
+        else:
+            clusters.append([l])
+    return clusters
 
 
 def group_messages(lines: List[Line], arr: np.ndarray) -> List[List[Line]]:
@@ -309,7 +383,7 @@ def group_messages(lines: List[Line], arr: np.ndarray) -> List[List[Line]]:
 # ---------- public functions ----------
 def extract_image(img: Image.Image, app: str = "auto", boxes: Optional[List[Box]] = None):
     """Process one screenshot. Returns messages, stats and debug info."""
-    img = img.convert("RGB")
+    img = ImageOps.exif_transpose(img).convert("RGB")
     arr = np.array(img)
     height, width = arr.shape[:2]
 
@@ -320,22 +394,40 @@ def extract_image(img: Image.Image, app: str = "auto", boxes: Optional[List[Box]
 
     kept, dropped = [], []
     for b in boxes:
-        outside = b.cy < height * prof.top_crop or b.cy > height * (1 - prof.bottom_crop)
-        if outside or TIME_ONLY.match(b.text) or prof.is_noise(b.text):
+        in_chrome_zone = b.cy < height * prof.top_crop or b.cy > height * (1 - prof.bottom_crop)
+        # the crop zone only removes text that is NOT inside a bubble (screenshots may have no header at all)
+        outside = in_chrome_zone and not in_bubble(arr, b)
+        cleaned = clean_text(b.text)
+        if (
+            outside
+            or TIME_ONLY.match(b.text)
+            or TICK_ONLY.match(b.text.strip())
+            or prof.is_noise(b.text)
+            or prof.is_noise(cleaned)
+            or not cleaned
+        ):
             dropped.append(b)
         else:
+            b.text = cleaned
             kept.append(b)
 
     lines = build_lines(kept)
-    chrome = [l for l in lines if is_centered(l, width)]       # timestamps, system banners
-    lines = [l for l in lines if not is_centered(l, width)]
+    # Only drop centered chrome when the entire bubble cluster is centered,
+    # so a short wrapped last line inside a multi-line right bubble is preserved.
+    kept_lines, chrome = [], []
+    for cluster in _cluster_bubbles(lines, arr, width):
+        if all(is_centered(l, width) for l in cluster):
+            chrome.extend(cluster)
+        else:
+            kept_lines.extend(cluster)
+    lines = kept_lines
     dropped.extend(b for l in chrome for b in l.boxes)
 
-    info = assign_sides(lines, width)
+    info = assign_sides(lines, width, arr)
 
     messages = []
     for g in group_messages(lines, arr):
-        text = TRAILING_TIME.sub("", " ".join(l.text for l in g)).strip()
+        text = clean_text(TRAILING_TIME.sub("", " ".join(l.text for l in g)))
         if text:
             messages.append({
                 "side": g[0].side,
@@ -353,11 +445,17 @@ def extract_image(img: Image.Image, app: str = "auto", boxes: Optional[List[Box]
     return {"messages": messages, "stats": stats, "lines": lines, "dropped": dropped}
 
 
+def _norm_overlap_text(text: str) -> str:
+    return re.sub(r"[\W_]+", " ", text.lower()).strip()
+
+
 def _overlap(prev, new):
     """Largest k such that the last k messages of prev equal the first k of new (overlapping screenshots)."""
     for k in range(min(len(prev), len(new)), 0, -1):
         if all(
-            (a["speaker"], a["text"].lower()) == (b["speaker"], b["text"].lower())
+            a["speaker"] == b["speaker"]
+            and _norm_overlap_text(a["text"])
+            and _norm_overlap_text(a["text"]) == _norm_overlap_text(b["text"])
             for a, b in zip(prev[-k:], new[:k])
         ):
             return k

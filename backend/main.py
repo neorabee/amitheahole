@@ -42,8 +42,13 @@ def extract(
     if chat_app != "auto" and chat_app not in profiles.PROFILES:
         raise HTTPException(400, f"chat_app must be 'auto' or one of: {', '.join(profiles.PROFILES)}")
 
+    if not files:
+        raise HTTPException(400, "Upload at least one screenshot.")
     if len(files) > MAX_FILES:
         raise HTTPException(400, f"Upload at most {MAX_FILES} screenshots.")
+
+    left_name = left_name.strip() or "Them"
+    right_name = right_name.strip() or "You"
 
     images = []
     for f in files:
