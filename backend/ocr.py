@@ -1,0 +1,412 @@
+"""
+ocr.py (v2) - turn chat screenshots into a structured conversation.
+
+Pipeline for one screenshot:
+  1. EasyOCR finds text boxes; we sample the background colour behind each box.
+  2. The chat app (WhatsApp / Instagram / iMessage / SMS) is detected, or you pass it in.
+  3. App chrome is removed (header, input bar, receipts, centered timestamps).
+  4. Boxes on the same row become lines.
+  5. Speaker is decided in this order of trust:
+        a) ALIGNMENT   - bubble hugs the left or right edge   (works even if both sides share a colour)
+        b) COLOUR      - only for ambiguous full-width lines, and only if the two sides really differ in colour
+        c) NEIGHBOUR   - the line just above/below is a confident one from the same bubble
+        d) EDGE        - which bubble edge the line lines up with
+     Anything decided by b-d is flagged "uncertain" so the UI can ask the user to check it.
+  6. Lines are merged into messages using side, colour, line gap and a pixel probe between lines
+     that checks whether a bubble gap exists.
+"""
+import colorsys
+import re
+from dataclasses import dataclass
+from statistics import median
+from typing import List, Optional, Tuple
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+import profiles
+
+# ---------- tunable settings ----------
+MIN_CONF = 0.25           # ignore OCR boxes below this confidence
+SIDE_TOLERANCE = 0.12     # margin imbalance (x image width) needed to call a side by alignment
+LINE_GAP_RATIO = 0.8      # gap between lines (x line height) above which a new message starts
+COLOR_SAME = 30           # RGB distance under which two colours count as "the same"
+COLOR_SEPARATION = 45     # left/right bubble colours must differ this much before colour is trusted
+CENTER_BALANCE = 0.06     # lines with nearly equal margins ...
+CENTER_MAX_WIDTH = 0.70   # ... and narrower than this (x width) are centered chrome (timestamps, banners)
+UPSCALE_BELOW = 900       # upscale small screenshots 2x before OCR (helps accuracy)
+# --------------------------------------
+
+_reader = None
+
+
+def get_reader():
+    """Load EasyOCR once (the first call downloads the model, ~100 MB)."""
+    global _reader
+    if _reader is None:
+        import easyocr
+        _reader = easyocr.Reader(["en"], gpu=False)
+    return _reader
+
+
+@dataclass
+class Box:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    text: str
+    conf: float
+    color: Tuple[float, float, float] = (128, 128, 128)
+
+    @property
+    def h(self):
+        return self.y1 - self.y0
+
+    @property
+    def cx(self):
+        return (self.x0 + self.x1) / 2
+
+    @property
+    def cy(self):
+        return (self.y0 + self.y1) / 2
+
+
+@dataclass
+class Line:
+    boxes: List[Box]
+    side: str = "unknown"
+    source: str = ""          # alignment | color | neighbor | edge | default
+
+    @property
+    def text(self):
+        return " ".join(b.text for b in sorted(self.boxes, key=lambda b: b.x0))
+
+    @property
+    def x0(self):
+        return min(b.x0 for b in self.boxes)
+
+    @property
+    def x1(self):
+        return max(b.x1 for b in self.boxes)
+
+    @property
+    def y0(self):
+        return min(b.y0 for b in self.boxes)
+
+    @property
+    def y1(self):
+        return max(b.y1 for b in self.boxes)
+
+    @property
+    def cy(self):
+        return sum(b.cy for b in self.boxes) / len(self.boxes)
+
+    @property
+    def h(self):
+        return median(b.h for b in self.boxes)
+
+    @property
+    def color(self):
+        return tuple(np.median([b.color for b in self.boxes], axis=0))
+
+
+# ---------- small helpers ----------
+def color_dist(a, b) -> float:
+    return float(np.linalg.norm(np.array(a, dtype=float) - np.array(b, dtype=float)))
+
+
+def bg_color(arr: np.ndarray, x0, y0, x1, y1):
+    """Background colour behind a text box = the most common colour in it (text is the minority)."""
+    h, w, _ = arr.shape
+    x0, x1 = max(0, int(x0)), min(w, int(x1))
+    y0, y1 = max(0, int(y0)), min(h, int(y1))
+    if x1 <= x0 or y1 <= y0:
+        return (128.0, 128.0, 128.0)
+    px = arr[y0:y1, x0:x1].reshape(-1, 3).astype(int)
+    q = px // 16
+    keys = q[:, 0] * 256 + q[:, 1] * 16 + q[:, 2]
+    vals, counts = np.unique(keys, return_counts=True)
+    mask = keys == vals[counts.argmax()]
+    return tuple(float(v) for v in px[mask].mean(axis=0))
+
+
+TIME_ONLY = re.compile(r"^\W*\d{1,2}\s*:\s*\d{2}\s*([ap]\.?m\.?)?\W*$", re.I)
+# trailing "10:42 PM" plus the OCR garbage WhatsApp's double tick turns into ("vv", "√", ...)
+TRAILING_TIME = re.compile(r"\s*\d{1,2}\s*:\s*\d{2}\s*(?:[ap]\.?m\.?)?(?:\s*[vV√✓✔/\\|]{1,3})?\s*$", re.I)
+
+
+# ---------- OCR ----------
+def run_ocr(img: Image.Image) -> List[Box]:
+    img = img.convert("RGB")
+    scale = 2 if img.width < UPSCALE_BELOW else 1
+    work = img.resize((img.width * scale, img.height * scale), Image.LANCZOS) if scale > 1 else img
+    arr = np.array(img)
+
+    boxes = []
+    for points, text, conf in get_reader().readtext(np.array(work)):
+        text = text.strip()
+        if not text or conf < MIN_CONF:
+            continue
+        xs = [p[0] / scale for p in points]
+        ys = [p[1] / scale for p in points]
+        b = Box(float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys)), text, float(conf))
+        b.color = bg_color(arr, b.x0, b.y0, b.x1, b.y1)
+        boxes.append(b)
+    return boxes
+
+
+# ---------- side / app detection ----------
+def classify_side(obj, width: int) -> str:
+    """By alignment: far from the left edge = right-aligned bubble, and vice versa."""
+    diff = obj.x0 - (width - obj.x1)
+    tol = SIDE_TOLERANCE * width
+    if diff > tol:
+        return "right"
+    if diff < -tol:
+        return "left"
+    return "unknown"
+
+
+def detect_app(boxes: List[Box], width: int, height: int) -> str:
+    """Guess the app from keywords on screen and the colour of the sent bubbles."""
+    text = " ".join(b.text.lower() for b in boxes)
+    scores = {app: 0 for app in profiles.APP_KEYWORDS}
+    for app, patterns in profiles.APP_KEYWORDS.items():
+        for p in patterns:
+            if re.search(p, text):
+                scores[app] += 2
+
+    cols = [b.color for b in boxes
+            if 0.10 * height < b.cy < 0.92 * height and classify_side(b, width) == "right"]
+    if cols:
+        r, g, b_ = (np.median(cols, axis=0) / 255.0)
+        h, s, v = colorsys.rgb_to_hsv(r, g, b_)
+        hue = h * 360
+        if s > 0.25 and v > 0.25:
+            if 95 <= hue <= 175:
+                scores["whatsapp"] += 3          # green bubbles
+            elif 195 <= hue <= 232:
+                scores["imessage"] += 3          # blue bubbles (SMS apps are blue too, keywords decide)
+                scores["sms"] += 1
+            elif 233 <= hue <= 310:
+                scores["instagram"] += 3         # purple / violet bubbles
+
+    best = max(scores, key=scores.get)
+    return best if scores[best] >= 2 else "generic"
+
+
+# ---------- layout analysis ----------
+def build_lines(boxes: List[Box]) -> List[Line]:
+    """Merge boxes that sit on the same row into one line."""
+    lines: List[Line] = []
+    for b in sorted(boxes, key=lambda b: b.cy):
+        if lines and abs(b.cy - lines[-1].cy) < 0.5 * max(b.h, lines[-1].h):
+            lines[-1].boxes.append(b)
+        else:
+            lines.append(Line([b]))
+    return lines
+
+
+def is_centered(line: Line, width: int) -> bool:
+    imbalance = abs(line.x0 - (width - line.x1))
+    return imbalance < CENTER_BALANCE * width and (line.x1 - line.x0) < CENTER_MAX_WIDTH * width
+
+
+def assign_sides(lines: List[Line], width: int) -> dict:
+    """Decide left/right for every line. Returns info about whether colour could be used."""
+    n = len(lines)
+    for l in lines:
+        l.side = classify_side(l, width)
+        l.source = "alignment" if l.side != "unknown" else ""
+    confident = [l.side for l in lines]          # what alignment alone decided
+
+    lefts = [l for l in lines if l.side == "left"]
+    rights = [l for l in lines if l.side == "right"]
+
+    # Is colour informative? Only if the two sides really have different colours.
+    use_color, lc, rc = False, None, None
+    if lefts and rights:
+        lc = np.median([l.color for l in lefts], axis=0)
+        rc = np.median([l.color for l in rights], axis=0)
+        use_color = color_dist(lc, rc) >= COLOR_SEPARATION
+
+    left_ref = median(l.x0 for l in lefts) if lefts else None     # typical left bubble edge
+    right_ref = median(l.x1 for l in rights) if rights else None  # typical right bubble edge
+
+    for i, l in enumerate(lines):
+        if confident[i] != "unknown":
+            continue
+
+        # b) colour (only when the sides actually differ in colour)
+        if use_color:
+            dl, dr = color_dist(l.color, lc), color_dist(l.color, rc)
+            if min(dl, dr) < COLOR_SAME * 1.5 and abs(dl - dr) > 15:
+                l.side, l.source = ("left" if dl < dr else "right"), "color"
+                continue
+
+        # c) a confident neighbouring line of the same bubble
+        votes = []
+        for j in (i - 1, i + 1):
+            if 0 <= j < n and confident[j] != "unknown":
+                gap = (l.y0 - lines[j].y1) if j < i else (lines[j].y0 - l.y1)
+                if gap < LINE_GAP_RATIO * l.h:
+                    votes.append(confident[j])
+        if votes and len(set(votes)) == 1:
+            l.side, l.source = votes[0], "neighbor"
+            continue
+
+        # d) which bubble edge does it line up with?
+        if left_ref is not None and right_ref is not None:
+            l.side = "left" if abs(l.x0 - left_ref) <= abs(l.x1 - right_ref) else "right"
+            l.source = "edge"
+        else:
+            l.side, l.source = "left", "default"
+
+    return {"color_used": use_color}
+
+
+def boundary_between(arr: np.ndarray, a: Line, b: Line) -> bool:
+    """Pixel probe: is there a bubble gap (page background) between line a and the line below it?"""
+    gap = b.y0 - a.y1
+    if gap < 6:
+        return False
+    xl, xr = int(max(a.x0, b.x0)), int(min(a.x1, b.x1))
+    if xr - xl < 10:
+        xl, xr = int(min(a.x0, b.x0)), int(max(a.x1, b.x1))
+    mid = int((a.y1 + b.y0) / 2)
+    H, W, _ = arr.shape
+    xl, xr = max(0, xl), min(W, xr)
+    if xr <= xl:
+        return False
+    ref = a.color
+    for y in range(mid - 2, mid + 3):
+        if 0 <= y < H and color_dist(np.median(arr[y, xl:xr], axis=0), ref) > COLOR_SAME:
+            return True
+    return False
+
+
+def group_messages(lines: List[Line], arr: np.ndarray) -> List[List[Line]]:
+    if not lines:
+        return []
+    med_h = median(l.h for l in lines)
+    groups: List[List[Line]] = []
+    for l in lines:
+        if groups:
+            prev = groups[-1][-1]
+            if (
+                prev.side == l.side
+                and color_dist(prev.color, l.color) < COLOR_SAME
+                and (l.y0 - prev.y1) < LINE_GAP_RATIO * med_h
+                and not boundary_between(arr, prev, l)
+            ):
+                groups[-1].append(l)
+                continue
+        groups.append([l])
+    return groups
+
+
+# ---------- public functions ----------
+def extract_image(img: Image.Image, app: str = "auto", boxes: Optional[List[Box]] = None):
+    """Process one screenshot. Returns messages, stats and debug info."""
+    img = img.convert("RGB")
+    arr = np.array(img)
+    height, width = arr.shape[:2]
+
+    if boxes is None:
+        boxes = run_ocr(img)
+    app_used = detect_app(boxes, width, height) if app == "auto" else app
+    prof = profiles.get_profile(app_used)
+
+    kept, dropped = [], []
+    for b in boxes:
+        outside = b.cy < height * prof.top_crop or b.cy > height * (1 - prof.bottom_crop)
+        if outside or TIME_ONLY.match(b.text) or prof.is_noise(b.text):
+            dropped.append(b)
+        else:
+            kept.append(b)
+
+    lines = build_lines(kept)
+    chrome = [l for l in lines if is_centered(l, width)]       # timestamps, system banners
+    lines = [l for l in lines if not is_centered(l, width)]
+    dropped.extend(b for l in chrome for b in l.boxes)
+
+    info = assign_sides(lines, width)
+
+    messages = []
+    for g in group_messages(lines, arr):
+        text = TRAILING_TIME.sub("", " ".join(l.text for l in g)).strip()
+        if text:
+            messages.append({
+                "side": g[0].side,
+                "text": text,
+                "uncertain": any(l.source != "alignment" for l in g),
+            })
+
+    stats = {
+        "app": app_used,
+        "boxes_found": len(boxes),
+        "boxes_used": len(kept),
+        "color_used_for_sides": info["color_used"],
+        "avg_confidence": round(sum(b.conf for b in boxes) / len(boxes), 3) if boxes else 0.0,
+    }
+    return {"messages": messages, "stats": stats, "lines": lines, "dropped": dropped}
+
+
+def _overlap(prev, new):
+    """Largest k such that the last k messages of prev equal the first k of new (overlapping screenshots)."""
+    for k in range(min(len(prev), len(new)), 0, -1):
+        if all(
+            (a["speaker"], a["text"].lower()) == (b["speaker"], b["text"].lower())
+            for a, b in zip(prev[-k:], new[:k])
+        ):
+            return k
+    return 0
+
+
+def build_conversation(images: List[Image.Image], left_name="Them", right_name="You", app="auto"):
+    """Process several screenshots (in chronological order) into one conversation."""
+    conversation, per_image = [], []
+    for idx, img in enumerate(images):
+        res = extract_image(img, app)
+        new = [
+            {"speaker": right_name if m["side"] == "right" else left_name,
+             "text": m["text"], "uncertain": m["uncertain"], "image_index": idx}
+            for m in res["messages"]
+        ]
+        new = new[_overlap(conversation, new):]
+        conversation.extend(new)
+        per_image.append(res["stats"])
+
+    for i, m in enumerate(conversation, start=1):
+        m["id"] = i
+
+    speakers = list(dict.fromkeys(m["speaker"] for m in conversation))
+    confs = [s["avg_confidence"] for s in per_image if s["boxes_found"]]
+    avg_conf = round(sum(confs) / len(confs), 3) if confs else 0.0
+    metadata = {
+        "num_images": len(images),
+        "num_messages": len(conversation),
+        "uncertain_messages": sum(m["uncertain"] for m in conversation),
+        "avg_ocr_confidence": avg_conf,
+        "low_confidence": avg_conf < 0.6,
+        "per_image": per_image,
+    }
+    return {"conversation": conversation, "speakers": speakers, "metadata": metadata}
+
+
+def draw_debug(img: Image.Image, lines: List[Line], dropped: List[Box] = (), label: str = "") -> Image.Image:
+    """blue = left speaker, green = right speaker, orange = side was a guess, red = ignored text."""
+    out = img.convert("RGB").copy()
+    d = ImageDraw.Draw(out)
+    for b in dropped:
+        d.rectangle([b.x0, b.y0, b.x1, b.y1], outline=(220, 0, 0), width=2)
+    for l in lines:
+        if l.source != "alignment":
+            color = (255, 140, 0)
+        else:
+            color = (0, 120, 255) if l.side == "left" else (0, 180, 60)
+        d.rectangle([l.x0, l.y0, l.x1, l.y1], outline=color, width=3)
+    if label:
+        d.text((10, 10), label, fill=(255, 0, 0))
+    return out
