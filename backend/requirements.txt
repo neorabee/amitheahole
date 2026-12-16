@@ -1,6 +1,8 @@
 fastapi
 uvicorn[standard]
 python-multipart
+pydantic
+python-dotenv
 easyocr
 pillow
 numpy

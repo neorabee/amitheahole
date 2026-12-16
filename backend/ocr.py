@@ -18,6 +18,7 @@ Pipeline for one screenshot:
 import colorsys
 import re
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from statistics import median
 from typing import List, Optional, Tuple
 
@@ -236,9 +237,26 @@ def build_lines(boxes: List[Box]) -> List[Line]:
     return lines
 
 
-def is_centered(line: Line, width: int) -> bool:
-    imbalance = abs(line.x0 - (width - line.x1))
-    return imbalance < CENTER_BALANCE * width and (line.x1 - line.x0) < CENTER_MAX_WIDTH * width
+def _bubble_span(arr: np.ndarray, line: Line) -> Tuple[float, float]:
+    """Return horizontal bounds of the enclosing bubble (if any), falling back to text bounds.
+    Prevents inline stripped timestamps or trailing emojis from making a bubble look centered."""
+    h, w, _ = arr.shape
+    cy = max(0, min(h - 1, int(line.cy)))
+    if not any(in_bubble(arr, b) for b in line.boxes):
+        return line.x0, line.x1
+    ref = line.color
+    bx0, bx1 = int(line.x0), int(line.x1)
+    while bx0 > 0 and color_dist(arr[cy, bx0 - 1], ref) <= COLOR_SAME:
+        bx0 -= 1
+    while bx1 < w - 1 and color_dist(arr[cy, bx1 + 1], ref) <= COLOR_SAME:
+        bx1 += 1
+    return float(bx0), float(bx1)
+
+
+def is_centered(line: Line, width: int, arr: Optional[np.ndarray] = None) -> bool:
+    x0, x1 = _bubble_span(arr, line) if arr is not None else (line.x0, line.x1)
+    imbalance = abs(x0 - (width - x1))
+    return imbalance < CENTER_BALANCE * width and (x1 - x0) < CENTER_MAX_WIDTH * width
 
 
 def assign_sides(lines: List[Line], width: int, arr: Optional[np.ndarray] = None) -> dict:
@@ -416,7 +434,7 @@ def extract_image(img: Image.Image, app: str = "auto", boxes: Optional[List[Box]
     # so a short wrapped last line inside a multi-line right bubble is preserved.
     kept_lines, chrome = [], []
     for cluster in _cluster_bubbles(lines, arr, width):
-        if all(is_centered(l, width) for l in cluster):
+        if all(is_centered(l, width, arr) for l in cluster):
             chrome.extend(cluster)
         else:
             kept_lines.extend(cluster)
@@ -449,15 +467,23 @@ def _norm_overlap_text(text: str) -> str:
     return re.sub(r"[\W_]+", " ", text.lower()).strip()
 
 
+def _same_overlap_msg(a: dict, b: dict) -> bool:
+    if a["speaker"] != b["speaker"]:
+        return False
+    ta, tb = _norm_overlap_text(a["text"]), _norm_overlap_text(b["text"])
+    if not ta or not tb:
+        return False
+    if ta == tb:
+        return True
+    if min(len(ta), len(tb)) >= 8:
+        return SequenceMatcher(None, ta, tb).ratio() >= 0.85
+    return False
+
+
 def _overlap(prev, new):
-    """Largest k such that the last k messages of prev equal the first k of new (overlapping screenshots)."""
+    """Largest k such that the last k messages of prev match the first k of new (overlapping screenshots)."""
     for k in range(min(len(prev), len(new)), 0, -1):
-        if all(
-            a["speaker"] == b["speaker"]
-            and _norm_overlap_text(a["text"])
-            and _norm_overlap_text(a["text"]) == _norm_overlap_text(b["text"])
-            for a, b in zip(prev[-k:], new[:k])
-        ):
+        if all(_same_overlap_msg(a, b) for a, b in zip(prev[-k:], new[:k])):
             return k
     return 0
 

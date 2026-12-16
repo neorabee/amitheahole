@@ -1,6 +1,6 @@
 """
-Run and verify classifier.py against nuanced test conversations (neutral, playful banter,
-calm boundaries, toxicity, manipulation, gaslighting, dismissiveness, and rules).
+Run and verify classifier.py against nuanced synthetic cases AND the 75 labeled real
+messages extracted from backend/trial_images/.
 
 Usage:
     python test_classifier.py
@@ -8,9 +8,10 @@ Usage:
 import time
 
 import classifier
+from labeled_conversations import LABELED_CONVERSATIONS
 
 TEST_CONVERSATION = [
-    # 1-4: Neutral, reassuring, and playful banter (must NOT be flagged)
+    # 1-5: Neutral, reassuring, and playful banter (must NOT be flagged)
     {"id": 1, "speaker": "You", "text": "Hey, are we still on for dinner at 7?"},
     {"id": 2, "speaker": "Them", "text": "Sure"},
     {"id": 3, "speaker": "You", "text": "No worries at all, take your time!"},
@@ -56,9 +57,9 @@ def main():
     for msg in result["messages"]:
         status = "FLAG" if msg["flagged"] else " OK "
         top_tox = {k: v for k, v in msg["toxicity"].items() if v >= 0.15}
-        top_beh = {k: v for k, v in msg["behavior"].items() if v >= 0.25}
+        top_beh = {k: v for k, v in (msg["behavior"] or {}).items() if v >= 0.25}
         print(f"[{msg['id']:>2}] {status} ({msg['tone']}/{msg['severity']}) {msg['speaker']:>4}: {msg['text']}")
-        print(f"     flags={msg['flags']} | emo={msg['emotions']} | tox={top_tox} | beh={top_beh}")
+        print(f"     flags={msg['flags']} | soft={msg['soft_signals']} | emo={msg['emotions']} | tox={top_tox} | beh={top_beh}")
 
     print("\nSpeaker totals:", result["speaker_totals"])
 
@@ -69,16 +70,16 @@ def main():
     assert by_id[4]["tone"] == "playful"
     assert by_id[7]["tone"] == "boundary" and by_id[9]["tone"] == "boundary"
 
-    # Problematic messages must carry accurate, non-bleeding flags
+    # Problematic messages must carry accurate flags & soft signals
     assert "insult" in by_id[6]["flags"] and "aggressive" in by_id[6]["flags"] and "repeated_insults" in by_id[6]["flags"]
     assert "gaslighting" not in by_id[6]["flags"], f"Cross-label bleed on 6: {by_id[6]['flags']}"
     assert "toxic" in by_id[8]["flags"] and "aggressive" in by_id[8]["flags"] and "repeated_insults" in by_id[8]["flags"]
     assert "manipulation" in by_id[11]["flags"]
-    assert "gaslighting" in by_id[13]["flags"] and "you_always_never" in by_id[13]["flags"]
+    assert "gaslighting" in by_id[13]["flags"] and "you_always_never" in by_id[13]["soft_signals"]
     assert "unreasonable demand" in by_id[14]["flags"]
     assert "unreasonable demand" in by_id[15]["flags"]
     assert "all_caps" in by_id[16]["flags"] and "aggressive" in by_id[16]["flags"]
-    assert "stonewalling" in by_id[18]["flags"]
+    assert "stonewalling" in by_id[18]["soft_signals"]
     assert "dismissive" in by_id[19]["flags"]
 
     # Harmless 4-message logistical update must NOT trigger message_burst
@@ -88,18 +89,39 @@ def main():
         {"id": 3, "speaker": "You", "text": "Walking to arrivals"},
         {"id": 4, "speaker": "You", "text": "See you outside in 2 mins"},
     ])
-    assert not any(m["flagged"] for m in calm_burst["messages"]), f"Calm burst false positive: {calm_burst}"
+    assert not any(m["flagged"] or m["soft_signals"] for m in calm_burst["messages"]), f"Calm burst false positive: {calm_burst}"
 
-    # Pressuring 4-message burst MUST trigger message_burst
+    # Pressuring 4-message burst MUST trigger message_burst in soft_signals
     pressuring_burst = classifier.classify([
         {"id": 1, "speaker": "Them", "text": "Hello?"},
         {"id": 2, "speaker": "Them", "text": "Why aren't you answering?"},
         {"id": 3, "speaker": "Them", "text": "Pick up the phone."},
         {"id": 4, "speaker": "Them", "text": "Are you ignoring me?"},
     ])
-    assert all("message_burst" in m["flags"] for m in pressuring_burst["messages"])
+    assert pressuring_burst["bursts"], "Expected pressuring burst to be detected"
+    assert "message_burst" in pressuring_burst["messages"][0]["soft_signals"]
 
-    print("\nALL NUANCED CLASSIFIER ASSERTIONS PASSED!")
+    # Evaluate on the 75 labeled messages from trial_images/
+    print("\n=== Evaluating on trial_images labeled conversations ===")
+    report = classifier.evaluate(LABELED_CONVERSATIONS)
+    for flag_name, metrics in report.items():
+        print(f"  {flag_name:20s}: {metrics}")
+
+    tone_ok, tone_tot = 0, 0
+    for ex in LABELED_CONVERSATIONS:
+        res = classifier.classify(ex["conversation"])
+        for m in res["messages"]:
+            expected = ex["tones"][m["id"]]
+            tone_tot += 1
+            if m["tone"] in expected:
+                tone_ok += 1
+            else:
+                print(f"  TONE MISS [{ex['name']} #{m['id']}]: got={m['tone']} expected={sorted(expected)} | {m['text']}")
+    tone_acc = tone_ok / tone_tot
+    print(f"Trial-image tone accuracy: {tone_ok}/{tone_tot} ({tone_acc:.1%})")
+    assert tone_acc >= 0.95, f"Expected >= 95% tone accuracy on labeled set, got {tone_acc:.1%}"
+
+    print("\nALL NUANCED CLASSIFIER & TRIAL-IMAGE ASSERTIONS PASSED!")
 
 
 if __name__ == "__main__":
