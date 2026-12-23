@@ -48,7 +48,7 @@ PROFILES = {
         r"(today|yesterday)",
         r"\d{1,2}\s+[a-z]+\s+\d{4}",                 # date chips: "12 December 2026"
         r".*end-to-end encrypted.*", r".*messages and calls.*",
-        r"type a message", r"message",
+        r"type a message", r"message", r"edited\.*",
     ]),
 
     "instagram": Profile("instagram", 0.14, 0.10, [
@@ -63,13 +63,13 @@ PROFILES = {
         r"delivered", r"sent", r"imessage", r"text message",
         r"read( \d{1,2}[:.]\d{2}\s*[ap]?\.?m?\.?)?",
         r"notify anyway", r"(today|yesterday)\b.*",
-        r"message",
+        r"message", r"edited\.*",
     ]),
 
     "sms": Profile("sms", 0.12, 0.09, [
         r"delivered", r"sent", r"sending\.*", r"read",
         r"(rcs|sms|text|chat) message", r"failed.*",
-        r"(today|yesterday)\b.*", r"message",
+        r"(today|yesterday)\b.*", r"message", r"edited\.*",
     ]),
 }
 

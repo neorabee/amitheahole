@@ -121,6 +121,38 @@ def main():
     print(f"Trial-image tone accuracy: {tone_ok}/{tone_tot} ({tone_acc:.1%})")
     assert tone_acc >= 0.95, f"Expected >= 95% tone accuracy on labeled set, got {tone_acc:.1%}"
 
+    # Bsf-style best-friend shock-humour copypasta and a plain question must not
+    # be treated as abuse / manipulation inside an established warm chat.
+    copypasta = (
+        "hey you turkey lurkey slut it's HOEvember you know what that means time to gobble "
+        "gobble gobble on a big 0 dick back in 1 4 2 our main bitch Christopher Columbus and "
+        "those slutty pilgrims had to cum 2 America in search of new dicks to suck send this "
+        "to 0 of your sluttiest pilgrim"
+    )
+    bsf_banter = classifier.classify([
+        {"id": 1, "speaker": "Tami", "text": "HAPPY BELATED BIRTHDAY!! I miss you and love youuu"},
+        {"id": 2, "speaker": "Tami", "text": copypasta},
+        {"id": 3, "speaker": "Sarah", "text": "Lolol okay okay love you too bestie lol"},
+        {"id": 4, "speaker": "Sarah", "text": "Where are you even staying? At your mom's?"},
+    ], uploader="Sarah")
+    bm = {m["id"]: m for m in bsf_banter["messages"]}
+    assert bsf_banter["conversation_context"]["relationship"] == "close_friendly"
+    assert not bm[2]["flagged"], bm[2]["flags"]
+    assert bm[2]["tone"] == "playful"
+    assert "friendly_shock_humor_banter" in bm[2]["tone_context"]["notes"]
+    assert not bm[4]["flagged"], bm[4]["flags"]
+    assert "manipulation" not in bm[4]["flags"]
+    assert bsf_banter["ahole"]["verdict_lean"] == "NAH"
+
+    # The same crude copypasta without established warmth is still flagged.
+    cold = classifier.classify([
+        {"id": 1, "speaker": "A", "text": "you are useless and i'm done with you"},
+        {"id": 2, "speaker": "B", "text": copypasta},
+    ])
+    cm = {m["id"]: m for m in cold["messages"]}
+    assert cold["conversation_context"]["relationship"] != "close_friendly"
+    assert cm[2]["flagged"], cm[2]["flags"]
+
     print("\nALL NUANCED CLASSIFIER & TRIAL-IMAGE ASSERTIONS PASSED!")
 
 

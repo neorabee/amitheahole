@@ -7,7 +7,10 @@ per-speaker totals, an escalation timeline, and highlights the verdict prompt ca
 
 Signals
   1. Emotion      (SamLowe/roberta-base-go_emotions)  - playful / caring / angry context
-  2. Toxicity     (unitary/toxic-bert)                - toxic, insult, threat, ...
+  2. Toxicity     (unitary/toxic-bert + Horizon-Labs/multilingual-toxicity-small) - two models
+                  must AGREE (min score) on toxic/insult/obscene; either may raise severe labels
+  2b. Politeness  (Intel/polite-guard)                - "impolite" probability; with anger it
+                  corroborates a hostility flag so one model's false positive can't flag a message
   3. Tactics      (MoritzLaurer/deberta-v3-base-zeroshot-v2.0, multi_label=True)
                   - manipulation, gaslighting, dismissive, aggressive, unreasonable demand,
                     each scored independently and compared to a "healthy" anchor.
@@ -24,6 +27,7 @@ Output notes
     other speaker, which is the main context a verdict needs to avoid blaming the responder.
   - Messages in a non-Latin script are not scored by the (English-only) models.
 """
+import os
 import re
 import threading
 import unicodedata
@@ -31,9 +35,26 @@ from collections import Counter
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+import ahole
+import tones
+
 TOXIC_MODEL = "unitary/toxic-bert"
 EMOTION_MODEL = "SamLowe/roberta-base-go_emotions"
 ZEROSHOT_MODEL = "MoritzLaurer/deberta-v3-base-zeroshot-v2.0"
+TOXIC_MODEL_2 = "Horizon-Labs/multilingual-toxicity-small"   # second opinion, Detoxify-style labels
+POLITE_MODEL = "Intel/polite-guard"                          # polite / somewhat polite / neutral / impolite
+
+# Horizon label -> toxic-bert label
+TOX2_LABEL_MAP = {
+    "toxicity": "toxic", "severe_toxicity": "severe_toxic", "obscene": "obscene",
+    "threat": "threat", "insult": "insult", "identity_attack": "identity_hate",
+}
+CONSENSUS_LABELS = {"toxic", "insult", "obscene"}  # both toxicity models must agree (min); others: either (max)
+# A toxic/insult/obscene flag also needs ONE of these corroborating signals (see _is_corroborated).
+IMPOLITE_CORROBORATION = 0.50
+ANGER_CORROBORATION = 0.30
+ANNOYANCE_CORROBORATION = 0.40
+DISGUST_CORROBORATION = 0.30
 
 BATCH_SIZE = 16
 MAX_CHARS = 1000           # hard character cap before tokenisation
@@ -87,8 +108,11 @@ HIGHLIGHT_LIMIT = 8
 # ----------------------------------------------------------------------------- regexes
 # Input is normalised first (curly quotes -> straight), so these only need plain apostrophes.
 YOU_ALWAYS_NEVER_RE = re.compile(
-    r"\b(?:you(?:'re|\s+are)?\s+(?:always|never)|all\s+you\s+ever\s+(?:do|say|care)|"
-    r"every\s+(?:single\s+)?(?:time\s+you|day|weekend|week|night|month))\b",
+    r"\b(?:you(?:'re|\s+are)?\s+(?:always|never)|(?:ur|u)\s+(?:always|never)|"
+    r"all\s+you\s+ever\s+(?:do|say|care)|every\s+(?:single\s+)?(?:time\s+you|day|weekend|week|night|month)|"
+    r"you\s+always\s+(?:do|say|need|want|ruin|start|complain|make)|"
+    r"you\s+never\s+(?:do|listen|care|help|cancel|answer|reply|try)|"
+    r"you(?:'re|\s+are|\s+ur)?\s+(?:so\s+|just\s+)?(?:negative|depressed|toxic|exhausting|needy|clingy|dramatic)\s+all\s+the\s+time)\b",
     re.I,
 )
 POSITIVE_ALWAYS_RE = re.compile(
@@ -97,60 +121,176 @@ POSITIVE_ALWAYS_RE = re.compile(
     re.I,
 )
 ALWAYS_STONEWALL_RE = re.compile(
-    r"^(?:k+|whatever|idc|i\s+don'?t\s+care|don'?t\s+care|not\s+my\s+problem|"
-    r"(?:i'?m|we'?re)\s+not\s+doing\s+this(?:\s+(?:rn|right\s+now))?)\W*$",
+    r"^(?:k+|whatever|idc|idgaf|i\s+don'?t\s+care|don'?t\s+care|not\s+my\s+problem|"
+    r"(?:i'?m|we'?re)\s+not\s+doing\s+this(?:\s+(?:rn|right\s+now))?|"
+    r"i'?m\s+done\s+(?:with\s+)?(?:this|you)|whatev(?:er)?|meh|cool\s+story)\W*$",
     re.I,
 )
 HOSTILE_DISMISSAL_RE = re.compile(
-    r"^(?:shut\s+up|stfu|grow\s+up|get\s+over\s+it|cry\s+about\s+it|talk\s+to\s+the\s+hand|"
-    r"none\s+of\s+your\s+business|who\s+asked)\W*$",
+    r"^(?:shut\s+up|shut\s+upp+|stfu|grow\s+up|get\s+over\s+it|cry\s+about\s+it|talk\s+to\s+the\s+hand|"
+    r"none\s+of\s+your\s+business|who\s+asked|nobody\s+asked|touch\s+grass|stay\s+mad|seethe|cope|"
+    r"get\s+a\s+life|kick\s+rocks|get\s+lost|go\s+away|ok\s+boomer|ok\s+buddy|sure\s+jan)\W*$",
     re.I,
 )
 CONDESCENDING_DISMISSAL_RE = re.compile(
-    r"\b(?:womp\s+womp|grow\s+up|act\s+your\s+age|not\s+that\s+deep|"
+    r"\b(?:womp\s+womp|grow\s+up|act\s+your\s+age|not\s+that\s+deep|it'?s\s+not\s+that\s+deep|"
     r"not\s+my\s+problem|deal\s+with\s+it\s+yourself|"
     r"blowing\s+this\s+(?:way\s+)?out\s+of\s+proportion|"
     r"talk\s+to\s+your\s+therapist|"
-    r"(?:done\s+being|stop\s+being)\s+(?:so\s+|too\s+)?(?:dramatic|sensitive|insecure|needy|emotional)|"
-    r"(?:you(?:'re|\s+are)|ur)\s+(?:just\s+)?(?:so|too)\s+(?:sensitive|dramatic|insecure))\b",
+    r"(?:done\s+being|stop\s+being)\s+(?:so\s+|too\s+)?(?:dramatic|sensitive|insecure|needy|emotional|crazy|delusional)|"
+    r"(?:you(?:'re|\s+are)|ur)\s+(?:just\s+)?(?:so|too)\s+(?:sensitive|dramatic|insecure|needy|emotional|crazy|delusional|pathetic)|"
+    r"you(?:'re|\s+are|\s+ur)?\s+(?:being\s+)?(?:cringe|mid|a\s+joke|so\s+mid|doing\s+too\s+much|too\s+much)|"
+    r"you\s+need\s+(?:help|therapy)|seek\s+help|get\s+a\s+grip|touch\s+grass|"
+    r"cry\s+about\s+it|stay\s+mad|seethe|cope\s+harder|"
+    r"you'?re\s+(?:a\s+)?walking\s+red\s+flag|walking\s+red\s+flag|"
+    r"nobody\s+asked|who\s+asked|ok\s+boomer|sure\s+jan|bless\s+your\s+heart|"
+    r"you\s+sound\s+(?:dumb|stupid|pathetic)|that'?s\s+cute)\b",
     re.I,
 )
 ULTIMATUM_RE = re.compile(
     r"\b(?:if\s+(?:we(?:'re|\s+are)\s+(?:gonna|going\s+to)|you\s+want\s+to)\s+(?:continue|keep|stay\s+in)\s+(?:this|our)\s+relationship|"
     r"(?:right\s+now|today)\s+or\s+(?:else|we(?:'re|\s+are)\s+done|i(?:'m|\s+am)\s+done)|"
-    r"(?:send|share)\s+(?:me\s+)?your\s+(?:live\s+)?location|take\s+a\s+photo\s+(?:of|to\s+prove))\b",
+    r"(?:send|share)\s+(?:me\s+)?your\s+(?:live\s+)?location|take\s+a\s+photo\s+(?:of|to\s+prove)|"
+    r"show\s+me\s+your\s+(?:phone|messages|texts|dms|location)|"
+    r"give\s+me\s+your\s+(?:password|phone|passcode|login)|"
+    r"you'?re\s+not\s+(?:allowed|going|wearing|talking)|"
+    r"(?:answer|reply\s+to)\s+me\s+(?:right\s+)?now|"
+    r"if\s+you\s+don'?t\s+(?:answer|reply|send|show|prove)|"
+    r"or\s+i'?ll\s+(?:leave|block|expose|post|tell)|or\s+it'?s\s+over|"
+    r"you'?ll\s+regret\s+(?:this|it)|watch\s+what\s+happens)\b",
     re.I,
 )
-TERSE_STONEWALL_RE = re.compile(r"^(?:fine|ok|okay|sure|cool|whatev)\W*$", re.I)
+REPORTED_DEMAND_RE = re.compile(
+    r"\byou(?:'re|\s+are)?\s+(?:literally\s+|just\s+|actually\s+|already\s+)?"
+    r"(?:demanded|asked|told|forced|made|pressured)\b.{0,80}\b"
+    r"(?:photo|pic|picture|screenshot|prove|location|password|phone|passcode|track|clean|delete)\b",
+    re.I,
+)
+ACTIVE_DEMAND_RE = re.compile(
+    r"^\s*(?:send|share|show|give|delete|block|take|prove|answer|reply|stop|pick|call|text)\b|"
+    r"\b(?:right\s+now|or\s+else|or\s+we(?:'re|\s+are)\s+done|if\s+you\s+don'?t)\b",
+    re.I,
+)
+TERSE_STONEWALL_RE = re.compile(r"^(?:fine|ok|okay|sure|cool|whatev(?:er)?|meh|hm+|mm+|right|k)\W*$", re.I)
 CHOICE_QUESTION_RE = re.compile(r"\b(?:or|want|wanna|should\s+we|where|when|what\s+time|which)\b", re.I)
 BOUNDARY_RE = re.compile(
     r"\b(?:please\s+don'?t\s+(?:talk|speak|yell|text|message)|"
     r"don'?t\s+(?:talk|speak)\s+to\s+me\s+like\s+that|"
-    r"i\s+need(?:ed)?\s+(?:some\s+)?space|"
+    r"i\s+need(?:ed)?\s+(?:some\s+)?space|need\s+some\s+space|take\s+some\s+space|"
     r"leave\s+me\s+alone|"
-    r"i'?m\s+not\s+comfortable|"
-    r"stop\s+yelling\s+at\s+me|"
+    r"i'?m\s+not\s+comfortable|not\s+comfortable\s+being|"
+    r"stop\s+(?:yelling|shouting|texting|messaging|contacting|tracking|monitoring)\s+(?:at\s+)?me|"
     r"let'?s\s+talk\s+(?:about\s+this\s+)?(?:tomorrow|later)|"
     r"i\s+need\s+a\s+(?:minute|moment|break)\s+to\s+calm\s+down|"
-    r"different\s+ideas\s+of\s+respect|setting\s+a\s+boundary)\b",
+    r"different\s+ideas\s+of\s+respect|setting\s+a\s+boundary|"
+    r"stop\s+it|we\s+can\s+talk\s+when|"
+    r"i\s+need\s+you\s+to\s+stop|do\s+not\s+contact\s+me|please\s+respect|"
+    r"i\s+said\s+no|no\s+means\s+no|that'?s\s+not\s+okay|that'?s\s+unacceptable|"
+    r"that'?s\s+a\s+boundary|my\s+boundary|respect\s+my\s+boundar(?:y|ies))\b",
     re.I,
 )
-GUILT_CONDITIONAL_RE = re.compile(r"\bif\s+you\s+(?:really\s+|actually\s+)?(?:loved|cared)\b", re.I)
-PLAYFUL_EMOJI_RE = re.compile(r"[😂🤣😭😜😝🤭]")
+GUILT_CONDITIONAL_RE = re.compile(
+    r"\b(?:if\s+you\s+(?:really\s+|actually\s+)?(?:loved|cared)|"
+    r"if\s+you\s+love\s+me|if\s+you\s+cared|"
+    r"after\s+(?:all\s+)?i(?:'ve|\s+have)?\s+done|"
+    r"after\s+everything\s+i(?:'ve|\s+have)?\s+done|"
+    r"look\s+what\s+you\s+made\s+me\s+do|you'?re\s+making\s+me|"
+    r"i\s+guess\s+i'?m\s+just\s+(?:the\s+worst|a\s+bad|selfish|terrible)|"
+    r"you\s+owe\s+me|you'?ll\s+be\s+sorry\s+if|"
+    r"you\s+should\s+feel\s+(?:bad|guilty|ashamed)|shame\s+on\s+you)\b",
+    re.I,
+)
+PLAYFUL_EMOJI_RE = re.compile(r"[😂🤣😭😜😝🤭😆😅😹😸💀🫠]")
+# Laughter / internet-playful cues that are safe to treat as banter without
+# needing a strongly amused emotion score.
+PLAYFUL_CUE_RE = re.compile(
+    r"\b(?:lol|lmao|lmfao|rofl|haha+|hehe+|jk|just\s+kidding|kidding|stoppp+|"
+    r"brooo+|bruhh+|dudeee+|no\s+cap|fr\s+fr|ong|slay|periodt|not\s+me|i\s+can'?t\s+even)\b|"
+    r"[😂🤣😆😅😹😸🤭]",
+    re.I,
+)
+# Friendly / celebratory banter ("HAPPY BDAY YOU FREAKING BOSS", "my boyyyy", "lol").
+AFFECTION_RE = re.compile(
+    r"\b(?:happy\s+(?:b-?day|birthday)|congrats|congratulations|love\s+you|miss\s+you|"
+    r"my\s+(?:boy+|guy|man|dude|girl)|legend|bestie)\b|[❤🎂🎉😂🤣]",
+    re.I,
+)
+# Explicit warmth/bond cues used to detect a close, affectionate relationship
+# across the whole conversation (not just a single message).
+BOND_CUE_RE = re.compile(
+    r"\b(?:bestie\w*|bff|best\s+friend\w*|"
+    r"love\s+(?:you+|u+|ya|yuh)|luv\s+(?:you+|u+|ya)|"
+    r"miss\s+(?:you+|u+|ya|yuh)|"
+    r"thank(?:s| you| u)\b|tysm|appreciate\s+(?:you|u|ya|it|that)\b|"
+    r"happy\s+(?:belated\s+)?(?:b-?day|birthday)|"
+    r"proud\s+of\s+(?:you|u)|care\s+about\s+(?:you|u)|here\s+for\s+(?:you|u)|"
+    r"my\s+(?:boy+|guy|man|girl)|xoxo|muah|hugs?|sending\s+love)\b|"
+    r"[❤💕💖💗💙💜🤗🥰😘]",
+    re.I,
+)
+# Copypasta / chain-message / holiday shock-joke formats. "send this to 0 ..."
+# is a joke template, not a controlling demand. Require a numeric/chain marker
+# so a real request ("send this to your boss") is not misread as a chain joke.
+SHOCK_HUMOR_RE = re.compile(
+    r"\b(?:send\s+(?:this|it)\s+to\s+(?:\d+|zero|one|two|three|four|five|ten|all)\b|"
+    r"forward\s+(?:this|it)\s+to|copy\s*(?:and\s*)?(?:paste|pasta)|copy.?pasta|"
+    r"pass\s+(?:this|it)\s+on|share\s+(?:this|it)\s+with\s+\d+|"
+    r"tag\s+\d+\s+(?:friends|people)|chain\s*(?:letter|message|mail)|"
+    r"gobble\s+gobble|turkey\s+lurkey|hoevember|"
+    r"if\s+you\s+don'?t\s+(?:send|share|forward)\s+this|"
+    r"nobody\s+(?:send|sends)\s+this)\b",
+    re.I,
+)
+SHOCK_ABSURD_RE = re.compile(
+    r"\b(?:gobble|turkey\s+lurkey|pilgrim|hoevember|dick|cock|pussy|cum|"
+    r"suck\s+my|eat\s+my|orgy|threesome|horny|sexy\s+pilgrim)\b",
+    re.I,
+)
+# Real conflict / coercion cues that must disable the friendly-banter discount.
+STRONG_CONFLICT_RE = re.compile(
+    r"\b(?:i\s+hate\s+you|fuck\s+(?:you|u)|screw\s+(?:you|u)|kill\s+yourself|kys|"
+    r"hope\s+you\s+die|go\s+die|drop\s+dead|"
+    r"i'?ll\s+(?:hurt|kill|find|expose|ruin|destroy|end)\s+you|"
+    r"you'?ll\s+(?:regret|be\s+sorry)|watch\s+your\s+back|watch\s+what\s+happens|"
+    r"you'?re\s+(?:dead|worthless|garbage|trash|a\s+waste\s+of\s+space|disgusting|pathetic)|"
+    r"you\s+are\s+(?:dead|worthless|garbage|trash|a\s+waste\s+of\s+space|disgusting|pathetic)|"
+    r"you\s+should\s+(?:die|kill\s+yourself)|nobody\s+(?:loves|cares\s+about)\s+you)\b",
+    re.I,
+)
+DIRECT_INSULT_RE = re.compile(
+    r"\byou(?:'re|\s+are|\s+ur)?\s+(?:such\s+|so\s+|a\s+|an\s+|just\s+|literally\s+)*"
+    r"(?:idiot|moron|loser|pathetic|worthless|useless|trash|garbage|disgusting|stupid|dumb|"
+    r"bitch|whore|slut|asshole|dick|cunt|retard\w*)\b",
+    re.I,
+)
 CHALLENGED_JOKE_RE = re.compile(
     r'"[^"]+"|\b(?:tell\s+me\s+how|explain\s+how|what\'?s\s+the\s+joke|not\s+a\s+joke|not\s+funny)\b',
     re.I,
 )
 MILD_IDIOM_RE = re.compile(r"\b(?:hell|pissed|damn|crap|sucks)\b", re.I)
+# Self-directed put-downs / apologies ("I'm an asshole", "I'm an idiot", "my bad") are not insults to the other person.
+SELF_DEPRECATION_RE = re.compile(
+    r"\b(?:i'?m|i\s+am|i\s+was)\s+(?:such\s+)?(?:an?\s+|the\s+)?(?:\w+\s+)?"
+    r"(?:asshole|idiot|jerk|dick|moron|loser|fool|mess|problem)\b|"
+    r"\bi\s+(?:fucked?|screwed)\s+up\b|"
+    r"(?:^|[.!?]\s*)(?:totally\s+)?(?:fucked|screwed)\s+(?:that|this|it)\s+up\b|"
+    r"\b(?:my\s+bad|my\s+fault|that'?s\s+on\s+me|i\s+messed\s+up|i\s+was\s+wrong)\b",
+    re.I,
+)
 # Cues that keep a calm-sounding message from skipping the (slow) tactics model.
 NLI_CUE_RE = re.compile(
     r"\b(?:or\s+(?:else|we(?:'re|\s+are)\s+done|i(?:'m|\s+am)\s+done)|"
-    r"give\s+me|send\s+me|delete|block|not\s+my\s+problem|deal\s+with\s+it|"
+    r"give\s+me|send\s+me|send\s+a\s+(?:photo|pic|picture|screenshot)|show\s+me|delete|block|"
+    r"not\s+my\s+problem|deal\s+with\s+it|prove\s+(?:it|where)|share\s+(?:your|ur)\s+location|"
     r"overreact(?:ing)?|imagining|your\s+fault|blame|shut\s+up|"
-    r"that\s+never\s+happened|i\s+never\s+said|you(?:'re|\s+are)\s+(?:crazy|insane|dramatic|too\s+sensitive|being\s+dramatic)|"
+    r"that\s+never\s+happened|i\s+never\s+said|you(?:'re|\s+are|\s+ur)\s+(?:crazy|insane|dramatic|too\s+sensitive|being\s+dramatic|delusional|pathetic)|"
     r"you\s+made\s+(?:that|it)\s+up|only\s+(?:asking|saying|doing\s+this)\s+because\s+i\s+care|"
     r"after\s+all\s+i(?:'ve)?\s+done|i\s+was\s+(?:just\s+)?joking|can'?t\s+you\s+take\s+a\s+joke|"
-    r"why\s+aren'?t\s+you\s+answer|are\s+you\s+ignoring|pick\s+up\s+the\s+phone|answer\s+me)\b",
+    r"why\s+aren'?t\s+you\s+answer|are\s+you\s+ignoring|pick\s+up\s+the\s+phone|answer\s+me|"
+    r"you'?re\s+(?:cooked|done|dead)|you\s+are\s+(?:cooked|done|dead)|"
+    r"i'?ll\s+(?:expose|post|tell|ruin)|you'?ll\s+regret|watch\s+what\s+happens|"
+    r"if\s+you\s+(?:really\s+|actually\s+)?(?:loved|cared)|you\s+owe\s+me|"
+    r"touch\s+grass|cry\s+about\s+it|stay\s+mad|cope|seethe|who\s+asked|nobody\s+asked)\b",
     re.I,
 )
 DEMAND_OR_CONFLICT_CUE_RE = NLI_CUE_RE  # backwards-compatible alias
@@ -177,25 +317,132 @@ SEVERITY_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3}
 
 # ----------------------------------------------------------------------------- models
 _toxic_pipe = None
+_toxic2_pipe = None      # optional second opinion; the classifier degrades to one model if it can't load
+_polite_pipe = None      # optional; without it corroboration relies on emotions only
 _emotion_pipe = None
 _zeroshot_pipe = None
 _load_lock = threading.Lock()
+# In auto mode require enough free VRAM for all FP16 pipelines plus headroom.
+# Explicit CLASSIFIER_DEVICE=cuda[...] bypasses this check.
+CLASSIFIER_GPU_MIN_FREE_MB = float(os.getenv("CLASSIFIER_GPU_MIN_FREE_MB", "2400"))
+
+
+def _resolve_classifier_device():
+    """Return (pipeline_device, label, dtype) from CLASSIFIER_DEVICE.
+
+    auto -> CUDA when available, otherwise CPU. Accepts cpu, cuda, cuda:N, or -1.
+    CUDA runs in float16 to fit the small-model set comfortably in 6 GB VRAM.
+    """
+    pref = os.getenv("CLASSIFIER_DEVICE", "auto").strip().lower() or "auto"
+    if pref in {"cpu", "-1"}:
+        return -1, "cpu", None
+
+    try:
+        import torch
+    except Exception as exc:  # noqa: BLE001 - torch is required to load pipelines anyway
+        if pref == "auto":
+            return -1, "cpu", None
+        raise RuntimeError(f"CLASSIFIER_DEVICE={pref!r} requires torch: {exc}") from exc
+
+    if not torch.cuda.is_available():
+        if pref == "auto" or pref == "cuda":
+            print("[classifier] CUDA not available; using CPU.")
+            return -1, "cpu", None
+        if pref.startswith("cuda:"):
+            raise RuntimeError(f"CLASSIFIER_DEVICE={pref!r} requested but CUDA is not available.")
+        print(f"[classifier] Unknown CLASSIFIER_DEVICE={pref!r}; falling back to CPU.")
+        return -1, "cpu", None
+
+    index = 0
+    if pref.startswith("cuda:"):
+        try:
+            index = int(pref.split(":", 1)[1])
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid CLASSIFIER_DEVICE={pref!r}; expected cuda:N.") from exc
+    elif pref not in {"auto", "cuda", "gpu"}:
+        print(f"[classifier] Unknown CLASSIFIER_DEVICE={pref!r}; falling back to CPU.")
+        return -1, "cpu", None
+
+    if index < 0 or index >= torch.cuda.device_count():
+        if pref == "auto":
+            print(f"[classifier] CUDA device {index} does not exist; using CPU.")
+            return -1, "cpu", None
+        raise RuntimeError(f"CLASSIFIER_DEVICE={pref!r} but only {torch.cuda.device_count()} CUDA device(s) found.")
+
+    if pref == "auto":
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(index)
+            free_mb = free_bytes / (1024 * 1024)
+            if free_mb < CLASSIFIER_GPU_MIN_FREE_MB:
+                print(
+                    f"[classifier] Only {free_mb:.0f} MiB VRAM free "
+                    f"(< {CLASSIFIER_GPU_MIN_FREE_MB:.0f}); using CPU."
+                )
+                return -1, "cpu", None
+        except Exception as exc:  # noqa: BLE001 - stay safe if memory query fails
+            print(f"[classifier] Could not query free VRAM ({exc}); using CPU.")
+            return -1, "cpu", None
+
+    return torch.device(f"cuda:{index}"), f"cuda:{index}", torch.float16
+
+
+def _load_pipeline(pipeline, task: str, model_name: str, device, label: str, dtype, **kwargs):
+    """Load one pipeline, falling back to CPU if the CUDA load/run setup fails."""
+    load_kwargs = {"model": model_name, **kwargs}
+    if dtype is not None:
+        load_kwargs["dtype"] = dtype
+    try:
+        pipe = pipeline(task, device=device, **load_kwargs)
+        print(f"[classifier] loaded {model_name} on {label}" + (f" ({dtype})" if dtype else ""))
+        return pipe
+    except Exception as exc:  # noqa: BLE001 - fall back to CPU on CUDA-specific failures
+        if "-1" == str(device) or device == -1:
+            raise
+        print(f"[classifier] GPU load failed for {model_name} ({exc}); retrying on CPU.")
+        try:
+            import torch
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        load_kwargs.pop("dtype", None)
+        return pipeline(task, device=-1, **load_kwargs)
 
 
 def load_models() -> None:
-    """Load the three Hugging Face pipelines once on CPU (thread-safe)."""
-    global _toxic_pipe, _emotion_pipe, _zeroshot_pipe
+    """Load the Hugging Face pipelines once (thread-safe). The two optional ones may be skipped."""
+    global _toxic_pipe, _toxic2_pipe, _polite_pipe, _emotion_pipe, _zeroshot_pipe
     if _toxic_pipe is not None and _emotion_pipe is not None and _zeroshot_pipe is not None:
         return
     with _load_lock:
         from transformers import pipeline
 
+        device, label, dtype = _resolve_classifier_device()
         if _emotion_pipe is None:
-            _emotion_pipe = pipeline("text-classification", model=EMOTION_MODEL, top_k=None, device=-1)
+            _emotion_pipe = _load_pipeline(
+                pipeline, "text-classification", EMOTION_MODEL, device, label, dtype, top_k=None
+            )
         if _toxic_pipe is None:
-            _toxic_pipe = pipeline("text-classification", model=TOXIC_MODEL, top_k=None, device=-1)
+            _toxic_pipe = _load_pipeline(
+                pipeline, "text-classification", TOXIC_MODEL, device, label, dtype, top_k=None
+            )
         if _zeroshot_pipe is None:
-            _zeroshot_pipe = pipeline("zero-shot-classification", model=ZEROSHOT_MODEL, device=-1)
+            _zeroshot_pipe = _load_pipeline(
+                pipeline, "zero-shot-classification", ZEROSHOT_MODEL, device, label, dtype
+            )
+        if _toxic2_pipe is None:
+            try:
+                _toxic2_pipe = _load_pipeline(
+                    pipeline, "text-classification", TOXIC_MODEL_2, device, label, dtype, top_k=None
+                )
+            except Exception as exc:  # noqa: BLE001 - optional model
+                print(f"[classifier] {TOXIC_MODEL_2} unavailable ({exc}); using toxic-bert only.")
+        if _polite_pipe is None:
+            try:
+                _polite_pipe = _load_pipeline(
+                    pipeline, "text-classification", POLITE_MODEL, device, label, dtype, top_k=None
+                )
+            except Exception as exc:  # noqa: BLE001 - optional model
+                print(f"[classifier] {POLITE_MODEL} unavailable ({exc}); corroboration uses emotions only.")
 
 
 # ----------------------------------------------------------------------------- text helpers
@@ -237,8 +484,16 @@ def _parse_ts(msg: dict) -> Optional[float]:
         return None
 
 
+def _model_text(text: str) -> str:
+    """Text as the models should see it: stretched letters collapsed, SHOUTING lowercased.
+    Case and elongation ("MY BOYYYY") skew the cased emotion model and inflate toxicity scores; the
+    ALL CAPS *rule* still looks at the original text."""
+    t = re.sub(r"(\w)\1{2,}", r"\1\1", text)
+    return t.lower() if _is_all_caps(text) else t
+
+
 # ----------------------------------------------------------------------------- scoring
-def _score_pipe(pipe, texts: List[str], idxs: List[int]) -> List[Dict[str, float]]:
+def _score_pipe(pipe, texts: List[str], idxs: List[int], function_to_apply: str = "sigmoid") -> List[Dict[str, float]]:
     """Run a multi-label text-classification pipe on texts[idxs]; others get {}."""
     out: List[Dict[str, float]] = [{} for _ in texts]
     if not idxs:
@@ -247,7 +502,7 @@ def _score_pipe(pipe, texts: List[str], idxs: List[int]) -> List[Dict[str, float
         [texts[i][:MAX_CHARS] for i in idxs],
         truncation=True,
         max_length=256,
-        function_to_apply="sigmoid",
+        function_to_apply=function_to_apply,
         batch_size=BATCH_SIZE,
     )
     for i, item in zip(idxs, raw):
@@ -262,8 +517,51 @@ def _score_emotions(texts: List[str], idxs: Optional[List[int]] = None) -> List[
 
 
 def _score_toxicity(texts: List[str], idxs: Optional[List[int]] = None) -> List[Dict[str, float]]:
+    """toxic-bert, merged with a second toxicity model when available.
+    toxic/insult/obscene take the LOWER of the two scores (both must agree, which removes single-model
+    false positives); threat/severe_toxic/identity_hate take the HIGHER (safety bias)."""
     idxs = list(range(len(texts))) if idxs is None else idxs
-    return _score_pipe(_toxic_pipe, texts, idxs)
+    first = _score_pipe(_toxic_pipe, texts, idxs)
+    if _toxic2_pipe is None:
+        return first
+    second_raw = _score_pipe(_toxic2_pipe, texts, idxs)
+    merged: List[Dict[str, float]] = []
+    for a, b_raw in zip(first, second_raw):
+        if not a:
+            merged.append({})
+            continue
+        b = {TOX2_LABEL_MAP[k]: v for k, v in b_raw.items() if k in TOX2_LABEL_MAP}
+        out: Dict[str, float] = {}
+        for lbl in set(a) | set(b):
+            x, y = a.get(lbl), b.get(lbl)
+            if x is None or y is None:
+                out[lbl] = x if y is None else y
+            else:
+                out[lbl] = round(min(x, y) if lbl in CONSENSUS_LABELS else max(x, y), 4)
+        merged.append(out)
+    return merged
+
+
+def _score_impolite(texts: List[str], idxs: Optional[List[int]] = None) -> List[Optional[float]]:
+    """P(impolite) from Intel/polite-guard (softmax over 4 classes). None when the model isn't loaded."""
+    if _polite_pipe is None:
+        return [None] * len(texts)
+    idxs = list(range(len(texts))) if idxs is None else idxs
+    raw = _score_pipe(_polite_pipe, texts, idxs, function_to_apply="softmax")
+    return [
+        next((v for k, v in d.items() if k.lower() == "impolite"), 0.0) if d else None
+        for d in raw
+    ]
+
+
+def _is_corroborated(emo: Dict[str, float], impolite: Optional[float]) -> bool:
+    """A toxic/insult/obscene flag needs a second kind of evidence: politeness model or negative affect."""
+    return bool(
+        (impolite is not None and impolite >= IMPOLITE_CORROBORATION)
+        or emo.get("anger", 0.0) >= ANGER_CORROBORATION
+        or emo.get("annoyance", 0.0) >= ANNOYANCE_CORROBORATION
+        or emo.get("disgust", 0.0) >= DISGUST_CORROBORATION
+    )
 
 
 def _score_behavior(premises: Dict[int, str], n: int) -> List[Optional[Dict[str, float]]]:
@@ -303,6 +601,7 @@ def _toxicity_flags(
     is_playful: bool = False,
     text: str = "",
     emo: Optional[Dict[str, float]] = None,
+    corroborated: bool = True,
 ) -> List[str]:
     flags = []
     anger = (emo or {}).get("anger", 0.0)
@@ -331,6 +630,8 @@ def _toxicity_flags(
                 continue  # toxic-bert over-fires on benign identity mentions
         elif score < thresh:
             continue
+        if lbl in CONSENSUS_LABELS and not corroborated:
+            continue  # one signal alone isn't enough: no impolite / angry / annoyed corroboration
         flags.append(lbl)
     return flags
 
@@ -351,13 +652,32 @@ def _behavior_flags(beh: Optional[Dict[str, float]], is_playful: bool) -> List[s
     return flags
 
 
+POSITIVE_CUE_RE = re.compile(
+    r"\b(?:thank(?:s| you| u)|thx|tysm|appreciate|grateful|thankful|aww+|yay|love\s+(?:you+|u+|ya|yuh)|"
+    r"miss\s+(?:you+|u+|ya)|bestie\w*|best\s+friend\w*|happy\s+(?:belated\s+)?(?:b-?day|birthday)|"
+    r"congrats|congratulations|so\s+glad|you'?re\s+the\s+best|proud\s+of\s+(?:you|u)|"
+    r"you'?re\s+so\s+(?:thoughtful|kind|sweet))\b|[:;]-?\)|❤|😊|🥰|😍",
+    re.I,
+)
+CONFRONTATION_JOKE_RE = re.compile(
+    r"\b(?:read that again|tell me how|what'?s funny|explain(?:ing)? (?:the|that) joke|"
+    r"are jokes|was(?:n'?t)? a joke|not funny|so funny)\b",
+    re.I,
+)
+
+
 def _classify_tone_context(text: str, emo: Dict[str, float], tox: Dict[str, float]) -> Tuple[bool, bool, bool]:
     """Return (is_playful, is_positive, is_boundary)."""
     anger = emo.get("anger", 0.0)
-    annoyance = emo.get("annoyance", 0.0)
+    annoyance = emo.get("annoyment", 0.0) or emo.get("annoyance", 0.0)
     disgust = emo.get("disgust", 0.0)
     amusement = emo.get("amusement", 0.0)
-    positive_score = max(emo.get(k, 0.0) for k in ("caring", "gratitude", "joy", "admiration", "love"))
+    positive_score = max(
+        emo.get(k, 0.0)
+        for k in ("caring", "gratitude", "joy", "admiration", "love", "excitement", "optimism")
+    )
+    if POSITIVE_CUE_RE.search(text) or BOND_CUE_RE.search(text) or AFFECTION_RE.search(text):
+        positive_score = max(positive_score, 0.6)
     guilt = bool(GUILT_CONDITIONAL_RE.search(text))
     challenged_joke = bool(CHALLENGED_JOKE_RE.search(text))
 
@@ -368,8 +688,9 @@ def _classify_tone_context(text: str, emo: Dict[str, float], tox: Dict[str, floa
         and annoyance < 0.20
         and tox.get("toxic", 0.0) < 0.20
     )
+    playful_cue = bool(PLAYFUL_CUE_RE.search(text)) and tox.get("toxic", 0.0) < 0.35
     is_playful = (
-        (amusement >= 0.55 or teasing_emoji)
+        (amusement >= 0.55 or teasing_emoji or playful_cue)
         and anger < 0.25
         and disgust < 0.25
         and not is_severe
@@ -385,6 +706,223 @@ def _classify_tone_context(text: str, emo: Dict[str, float], tox: Dict[str, floa
         and anger < 0.35 and not guilt
     )
     return is_playful, is_positive, is_boundary
+
+
+def _message_is_warm(text: str, emo: Dict[str, float]) -> bool:
+    """Warm/affectionate/celebratory message signal used for relationship context."""
+    if BOND_CUE_RE.search(text) or AFFECTION_RE.search(text):
+        return True
+    pos = max(
+        emo.get("caring", 0.0), emo.get("love", 0.0), emo.get("gratitude", 0.0),
+        emo.get("joy", 0.0), emo.get("optimism", 0.0), emo.get("amusement", 0.0),
+    )
+    neg = max(
+        emo.get("anger", 0.0), emo.get("disgust", 0.0),
+        emo.get("disapproval", 0.0), emo.get("annoyance", 0.0),
+    )
+    return pos >= 0.55 and neg < 0.30 and not STRONG_CONFLICT_RE.search(text or "")
+
+
+def _message_has_conflict(text: str, emo: Dict[str, float], tox: Dict[str, float]) -> bool:
+    """Serious conflict/coercion cues that should suspend the banter discount."""
+    if not text:
+        return False
+    tox = tox or {}
+    emo = emo or {}
+    if STRONG_CONFLICT_RE.search(text):
+        return True
+    # Chain/shock jokes contain imperative "send this" text but are not coercion.
+    if not SHOCK_HUMOR_RE.search(text):
+        if BOUNDARY_RE.search(text) or GUILT_CONDITIONAL_RE.search(text):
+            return True
+        if ULTIMATUM_RE.search(text) or REPORTED_DEMAND_RE.search(text):
+            return True
+        if HOSTILE_DISMISSAL_RE.match(text.strip()):
+            return True
+        if CONDESCENDING_DISMISSAL_RE.search(text) and max(
+            emo.get("anger", 0.0), emo.get("disgust", 0.0), emo.get("disapproval", 0.0)
+        ) >= 0.35:
+            return True
+    if max(tox.get("threat", 0.0), tox.get("identity_hate", 0.0)) >= 0.70:
+        return True
+    return False
+
+
+def _analyze_conversation_context(
+    texts: List[str],
+    emo_list: List[Dict[str, float]],
+    tox_list: List[Dict[str, float]],
+    speakers: List[str],
+) -> dict:
+    """Detect a close/warm relationship and whether conflict cues are present."""
+    n = len(texts)
+    warm_idxs: List[int] = []
+    playful_idxs: List[int] = []
+    conflict_idxs: List[int] = []
+    warm_speakers = set()
+    bond_count = 0
+    for i in range(n):
+        text = texts[i] or ""
+        emo = emo_list[i] if i < len(emo_list) else {}
+        tox = tox_list[i] if i < len(tox_list) else {}
+        sp = speakers[i] if i < len(speakers) else "Unknown"
+        if _message_is_warm(text, emo):
+            warm_idxs.append(i)
+            warm_speakers.add(sp)
+            if BOND_CUE_RE.search(text):
+                bond_count += 1
+        if (PLAYFUL_CUE_RE.search(text) or emo.get("amusement", 0.0) >= 0.55) and not _message_has_conflict(text, emo, tox):
+            playful_idxs.append(i)
+        if _message_has_conflict(text, emo, tox):
+            conflict_idxs.append(i)
+
+    warm_total = len(warm_idxs)
+    mutual_warmth = len(warm_speakers) >= 2 and warm_total >= 2
+    # Single-speaker screenshots can still establish warmth via >=2 bond cues.
+    close_friendly = (
+        warm_total >= 2
+        and bond_count >= 1
+        and (mutual_warmth or bond_count >= 2)
+        and not conflict_idxs
+    )
+    friendly_banter = close_friendly or (
+        not conflict_idxs and warm_total >= 1 and len(playful_idxs) >= 2
+    )
+    if conflict_idxs:
+        relationship = "conflict"
+    elif close_friendly:
+        relationship = "close_friendly"
+    elif friendly_banter:
+        relationship = "friendly_banter"
+    else:
+        relationship = "neutral"
+
+    evidence: List[str] = []
+    if warm_total:
+        evidence.append(f"{warm_total} warm/affectionate message(s)")
+    if bond_count:
+        evidence.append(f"{bond_count} explicit bond/bestie/love cue(s)")
+    if mutual_warmth:
+        evidence.append("warmth from both speakers")
+    if playful_idxs:
+        evidence.append(f"{len(playful_idxs)} playful/laughter cue(s)")
+    if conflict_idxs:
+        evidence.append(f"{len(conflict_idxs)} conflict/boundary cue(s)")
+
+    if relationship == "close_friendly":
+        summary = (
+            "Close, mutually warm relationship/banter context detected "
+            f"({'; '.join(evidence)}). Crude jokes, profanity, shock-humour or copypasta "
+            "between them read as playful unless someone sets a boundary, expresses hurt, "
+            "or makes a real threat/controlling demand."
+        )
+    elif relationship == "friendly_banter":
+        summary = (
+            "Friendly/playful banter context detected without conflict cues "
+            f"({'; '.join(evidence) or 'laughter/positive cues'})."
+        )
+    elif relationship == "conflict":
+        summary = (
+            "Conflict/boundary cues detected "
+            f"({'; '.join(evidence)}); crude language is not discounted as friendly banter."
+        )
+    else:
+        summary = "No established close/warm relationship context detected; judge messages individually."
+    return {
+        "relationship": relationship,
+        "close_friendly": close_friendly,
+        "friendly_banter": friendly_banter,
+        "mutual_warmth": mutual_warmth,
+        "warm_messages": warm_total,
+        "playful_messages": len(playful_idxs),
+        "conflict_messages": len(conflict_idxs),
+        "evidence": evidence,
+        "summary": summary,
+    }
+
+
+def _is_friendly_shock_humor(
+    idx: int,
+    texts: List[str],
+    emo_list: List[Dict[str, float]],
+    tox_list: List[Dict[str, float]],
+    context: dict,
+) -> bool:
+    """Whether message idx is crude shock-humour/copypasta inside warm banter."""
+    if not context.get("close_friendly") or not (0 <= idx < len(texts)):
+        return False
+    text = texts[idx] or ""
+    if not text:
+        return False
+    emo = emo_list[idx] if idx < len(emo_list) else {}
+    tox = tox_list[idx] if idx < len(tox_list) else {}
+    if _message_has_conflict(text, emo, tox):
+        return False
+    if max(
+        emo.get("anger", 0.0), emo.get("disgust", 0.0),
+        emo.get("annoyance", 0.0), emo.get("disapproval", 0.0),
+    ) >= 0.45:
+        return False
+    raw_profane = max(
+        tox.get("toxic", 0.0), tox.get("obscene", 0.0), tox.get("insult", 0.0),
+        tox.get("severe_toxic", 0.0), tox.get("identity_hate", 0.0),
+    )
+    if raw_profane < 0.55:
+        return False
+    # Must be embedded in warmth, not the only message in the conversation.
+    has_warm_neighbor = False
+    for j in range(max(0, idx - 2), min(len(texts), idx + 2)):
+        if j == idx:
+            continue
+        emo_j = emo_list[j] if j < len(emo_list) else {}
+        if _message_is_warm(texts[j] or "", emo_j):
+            has_warm_neighbor = True
+            break
+    if not has_warm_neighbor:
+        return False
+    if DIRECT_INSULT_RE.search(text):
+        return False
+    if (
+        NLI_CUE_RE.search(text) or GUILT_CONDITIONAL_RE.search(text)
+        or ULTIMATUM_RE.search(text) or REPORTED_DEMAND_RE.search(text)
+    ):
+        return False
+    if SHOCK_HUMOR_RE.search(text):
+        return True
+    # A real coercive demand outside a chain/shock format is not banter.
+    if ACTIVE_DEMAND_RE.search(text):
+        return False
+    if SHOCK_ABSURD_RE.search(text):
+        return True
+    words = len(re.findall(r"[A-Za-z]+", text))
+    return words >= 6 and raw_profane >= 0.70
+
+
+def _filter_friendly_nli_flags(
+    flags: List[str], text: str, emo: Dict[str, float], tox: Dict[str, float]
+) -> List[str]:
+    """Drop context-blind NLI false positives in an established friendly chat.
+
+    Questions such as "Where are you even staying? At your mom's?" can trip the
+    zero-shot manipulation model. In a warm relationship require a concrete
+    textual conflict/control cue or strong negative affect to keep NLI flags.
+    """
+    if not flags:
+        return flags
+    if (
+        NLI_CUE_RE.search(text) or GUILT_CONDITIONAL_RE.search(text)
+        or ULTIMATUM_RE.search(text) or REPORTED_DEMAND_RE.search(text)
+        or ACTIVE_DEMAND_RE.search(text)
+        or HOSTILE_DISMISSAL_RE.match(text.strip()) or CONDESCENDING_DISMISSAL_RE.search(text)
+        or YOU_ALWAYS_NEVER_RE.search(text)
+        or max(tox.get("threat", 0.0), tox.get("identity_hate", 0.0)) >= 0.70
+    ):
+        return flags
+    neg = max(
+        emo.get("anger", 0.0), emo.get("annoyance", 0.0),
+        emo.get("disgust", 0.0), emo.get("disapproval", 0.0),
+    )
+    return flags if neg >= 0.50 else []
 
 
 def _is_stonewall(stripped: str, reply_text: str, emo: Dict[str, float]) -> bool:
@@ -415,8 +953,8 @@ def _detect_message_rules(
 ) -> List[str]:
     flags: List[str] = []
     calm = is_playful or is_positive or is_boundary
-    if _is_all_caps(text) and not calm:
-        flags.append("all_caps")
+    if _is_all_caps(text) and not calm and (emo.get("anger", 0.0) >= 0.35 or emo.get("annoyance", 0.0) >= 0.45):
+        flags.append("all_caps")  # shouting alone is enthusiasm too ("MY BOYYYY"): needs negative affect
     if YOU_ALWAYS_NEVER_RE.search(text) and not POSITIVE_ALWAYS_RE.search(text) and not calm:
         flags.append("you_always_never")
     if GUILT_CONDITIONAL_RE.search(text):
@@ -434,16 +972,66 @@ def _detect_message_rules(
 
 
 def _determine_tone_and_severity(
-    flags: List[str], emo: Dict[str, float], is_playful: bool, is_positive: bool, is_boundary: bool
+    flags: List[str],
+    emo: Dict[str, float],
+    is_playful: bool,
+    is_positive: bool,
+    is_boundary: bool,
+    tone_scores: Optional[Dict[str, float]] = None,
+    conflict_context: bool = False,
+    text: str = "",
 ) -> Tuple[str, str]:
-    """`flags` contains hard AND soft flags."""
+    """Resolve the canonical tone and severity from flags + rich tone scores.
+
+    `flags` contains hard AND soft flags. `tone_scores` (from tones.py) lets the
+    canonical label see nuanced/contextual tone evidence without changing the
+    flag taxonomy.
+    """
+    ts = tone_scores or {}
     if not flags:
-        if is_playful:
+        soft_neg = max(
+            ts.get("hurt", 0.0), ts.get("vulnerable", 0.0), ts.get("defensive", 0.0),
+            ts.get("anxious", 0.0), ts.get("disappointed", 0.0),
+        )
+        warm_ok = not (conflict_context and soft_neg >= 0.4)
+        friction_max = max((ts.get(t, 0.0) for t in tones.FRICTION_TONES), default=0.0)
+        warm_max = max((ts.get(t, 0.0) for t in tones.WARM_TONES), default=0.0)
+        playful_max = max(ts.get("playful", 0.0), ts.get("teasing", 0.0), ts.get("flirty", 0.0))
+        # Playful only wins when friction is not competing with it. In an active
+        # conflict, "amusement" is often sarcasm/defensiveness, not banter.
+        challenging_joke = bool(CONFRONTATION_JOKE_RE.search(text))
+        playful_ok = (
+            friction_max < 0.48
+            and not (conflict_context and (friction_max >= 0.42 or challenging_joke))
+        )
+        if is_playful and (not ts or playful_max >= 0.3) and playful_ok:
             return "playful", "none"
         if is_boundary:
             return "boundary", "none"
-        if is_positive:
+        # Clear apology / accountability ("I'm sorry, my bad", "I fucked that up")
+        # should not be overridden by a noisy anger/annoyance emotion score.
+        if max(ts.get("apologetic", 0.0), ts.get("accountable", 0.0)) >= 0.5:
+            return "neutral", "none"
+        if is_positive and warm_ok:
             return "positive", "none"
+
+        if warm_max >= 0.55 and warm_ok and friction_max < 0.45 and not conflict_context:
+            return "positive", "none"
+        if ts.get("boundary", 0.0) >= 0.55 and friction_max < 0.6:
+            return "boundary", "none"
+        if playful_max >= 0.55 and playful_ok and conf_safe(ts):
+            return "playful", "none"
+        for label, val in sorted(ts.items(), key=lambda kv: kv[1], reverse=True):
+            if val < 0.42:
+                break
+            if label == "critical" and val < 0.58:
+                continue  # mild disapproval alone isn't criticism
+            canon = tones.TONE_META.get(label, ("neutral",))[0]
+            if canon in ("frustrated", "critical", "dismissive", "manipulative", "hostile", "pressuring"):
+                # critical/dismissive shouldn't steal clearly warm/playful turns
+                if label in ("critical",) and (is_playful or is_positive or warm_max >= 0.55):
+                    continue
+                return canon, "none"
         if emo.get("anger", 0.0) >= 0.35 or emo.get("annoyance", 0.0) >= 0.45:
             return "frustrated", "none"
         return "neutral", "none"
@@ -458,7 +1046,20 @@ def _determine_tone_and_severity(
     else:
         severity = "low"
 
-    if "hostility" in families:
+    hostile_rich = max(ts.get("hostile", 0.0), ts.get("contemptuous", 0.0), ts.get("threatening", 0.0))
+    hostile_trigger = (
+        emo.get("anger", 0.0) >= 0.3
+        or emo.get("disgust", 0.0) >= 0.35
+        or _is_all_caps(text)
+        or (ts.get("contemptuous", 0.0) >= 0.55 and ts.get("condescending", 0.0) >= 0.55)
+        or bool(fs & {"aggressive", "all_caps", "toxic", "insult", "obscene", "severe_toxic", "threat", "identity_hate"})
+        or bool(hard & {"aggressive", "all_caps"})
+    )
+    if hostile_rich >= 0.5 and hostile_trigger and "hostility" not in families:
+        # Gen Z contempt ("you're cooked", "whining like a child") can carry a
+        # manipulation/dismissal flag while the tone is unmistakably hostile.
+        tone = "hostile"
+    elif "hostility" in families:
         tone = "hostile"
     elif "manipulation" in families:
         tone = "manipulative"
@@ -469,6 +1070,14 @@ def _determine_tone_and_severity(
     else:
         tone = "pressuring"
     return tone, severity
+
+
+def conf_safe(ts: Dict[str, float]) -> bool:
+    """Playful rich tone shouldn't win when strong friction/hurt is present."""
+    return max(
+        ts.get("hostile", 0.0), ts.get("contemptuous", 0.0), ts.get("hurt", 0.0),
+        ts.get("manipulative", 0.0), ts.get("threatening", 0.0),
+    ) < 0.5
 
 
 def _find_bursts(
@@ -498,34 +1107,49 @@ def _find_bursts(
 
 
 # ----------------------------------------------------------------------------- main entry
-def classify(conversation: List[dict]) -> dict:
+def classify(conversation: List[dict], uploader: Optional[str] = None) -> dict:
     """
     Analyze a reconstructed conversation for toxic, manipulative, aggressive, or problematic patterns.
 
     Args:
         conversation: list of {"speaker": str, "text": str} with optional "id" and
                       optional "timestamp" (epoch seconds or ISO string).
+        uploader: optional name of the person asking "Am I the A-hole?" (used by
+                  the A-hole mechanism; defaults to "You" or the last speaker).
 
     Returns:
         {
           "messages": [ {id, speaker, text, evaluated, nli_evaluated, flagged, flags, soft_signals,
                          flag_scores, tone, severity, reactive, reply_to, toxicity, behavior,
-                         emotions, rule_flags, warnings} ... ],
+                         emotions, rule_flags, warnings, tones, tone_scores, tone_intensity,
+                         tone_context, tone_validation} ... ],
           "speaker_totals": {speaker: {...counts, first_flagged_message_id...}},
           "escalation": {"first_flagged_speaker", "first_flagged_message_id"} | None,
           "bursts": [...], "highlights": [...], "warnings": [...], "summary": str,
+          "tone_network": {...}, "ahole": {...},
         }
     """
     if not conversation:
         return {
             "messages": [], "speaker_totals": {}, "escalation": None, "bursts": [],
             "highlights": [], "warnings": [], "summary": "No messages to analyze.",
+            "conversation_context": {
+                "relationship": "neutral", "close_friendly": False, "friendly_banter": False,
+                "mutual_warmth": False, "warm_messages": 0, "playful_messages": 0,
+                "conflict_messages": 0, "evidence": [],
+                "summary": "No messages to analyze.",
+            },
+            "tone_network": {"nodes": [], "edges": [], "speaker_profiles": {}, "transitions": [],
+                             "relation_counts": {}, "escalation_chains": [], "repair_arcs": [],
+                             "dynamic": "neutral_exchange", "summary": "No messages to analyze."},
+            "ahole": ahole.build_ahole_analysis([], None, uploader, None),
         }
 
     load_models()
     n = len(conversation)
 
     texts = [_clean_text(m.get("text")) for m in conversation]
+    model_texts = [_model_text(t) for t in texts]   # what the models see; rules and output keep `texts`
     speakers = [m.get("speaker") or "Unknown" for m in conversation]
     ids = [m.get("id", i + 1) for i, m in enumerate(conversation)]
     non_latin = [bool(t) and _non_latin_ratio(t) > 0.5 for t in texts]
@@ -539,8 +1163,17 @@ def classify(conversation: List[dict]) -> dict:
             j -= 1
         reply_idx.append(j if j >= 0 else None)
 
-    emo_list = _score_emotions(texts, model_idx)
-    tox_list = _score_toxicity(texts, model_idx)
+    emo_list = _score_emotions(model_texts, model_idx)
+    tox_list = _score_toxicity(model_texts, model_idx)
+    impolite_list = _score_impolite(model_texts, model_idx)
+    conversation_context = _analyze_conversation_context(texts, emo_list, tox_list, speakers)
+    shock_humor = [
+        _is_friendly_shock_humor(i, texts, emo_list, tox_list, conversation_context)
+        for i in range(n)
+    ]
+    friendly_context = bool(
+        conversation_context.get("close_friendly") or conversation_context.get("friendly_banter")
+    )
 
     # ---- decide who goes through the slow tactics model
     ctx: List[Tuple[bool, bool, bool]] = []
@@ -550,7 +1183,9 @@ def classify(conversation: List[dict]) -> dict:
             ctx.append((False, False, False))
             continue
         emo, tox, text = emo_list[i], tox_list[i], texts[i]
-        is_playful, is_positive, is_boundary = _classify_tone_context(text, emo, tox)
+        is_playful, is_positive, is_boundary = _classify_tone_context(model_texts[i], emo, tox)
+        if shock_humor[i]:
+            is_playful = True
         ctx.append((is_playful, is_positive, is_boundary))
 
         neg = sum(emo.get(k, 0.0) for k in ("anger", "annoyance", "disapproval", "disgust", "sadness"))
@@ -564,7 +1199,7 @@ def classify(conversation: List[dict]) -> dict:
         undirected_playful = is_playful and not YOU_RE.search(text) and not NLI_CUE_RE.search(text)
         if words >= 3 and not is_boundary and not pure_neutral and not undirected_playful:
             r = reply_idx[i]
-            premises[i] = _build_premise(text, texts[r] if r is not None else None)
+            premises[i] = _build_premise(model_texts[i], model_texts[r] if r is not None else None)
     beh_list = _score_behavior(premises, n)
 
     # ---- pass 1: per-message flags
@@ -577,8 +1212,21 @@ def classify(conversation: List[dict]) -> dict:
         text, emo, tox, beh = texts[i], emo_list[i], tox_list[i], beh_list[i]
         is_playful, is_positive, is_boundary = ctx[i]
 
-        tox_flags = _toxicity_flags(tox, is_playful, text, emo) if i in model_idx else []
+        tox_flags = (
+            _toxicity_flags(tox, is_playful, text, emo, _is_corroborated(emo, impolite_list[i]))
+            if i in model_idx else []
+        )
         beh_flags = _behavior_flags(beh, is_playful)
+        if friendly_context and not shock_humor[i] and beh_flags:
+            beh_flags = _filter_friendly_nli_flags(beh_flags, text, emo, tox)
+        if SELF_DEPRECATION_RE.search(text):  # "I'm an asshole" is accountability, not an insult to the other person
+            tox_flags = [f for f in tox_flags if f not in ("toxic", "insult", "obscene")]
+            beh_flags = [f for f in beh_flags if f != "aggressive"]
+        # Accusing someone of a past demand ("You literally demanded a photo to
+        # prove where I am") is a complaint, not the speaker issuing a demand.
+        reported_demand = bool(REPORTED_DEMAND_RE.search(text)) and not ACTIVE_DEMAND_RE.search(text)
+        if reported_demand:
+            beh_flags = [f for f in beh_flags if f != "unreasonable demand"]
 
         if (
             not is_playful and not is_boundary and "aggressive" not in beh_flags
@@ -594,14 +1242,30 @@ def classify(conversation: List[dict]) -> dict:
             _detect_message_rules(text, texts[r] if r is not None else None, emo, is_playful, is_positive, is_boundary)
             if text else []
         )
+        if reported_demand:
+            rule_flags = [f for f in rule_flags if f != "unreasonable demand"]
+
+        # Shouting that already passed the negative-affect gate (see _detect_message_rules) and shows real
+        # anger is aggressive, even when no toxicity model fires (lowercased model input lowers anger scores).
+        if "all_caps" in rule_flags and "aggressive" not in beh_flags and emo.get("anger", 0.0) >= 0.40:
+            beh_flags.append("aggressive")
 
         scores: Dict[str, float] = {}
-        for f in tox_flags:
-            scores[f] = tox.get(f, 0.0)
-        for f in beh_flags:
-            scores[f] = (beh or {}).get(f, emo.get("anger", 0.0))
-        for f in rule_flags:
-            scores.setdefault(f, 1.0)
+        if shock_humor[i]:
+            # Friendly shock-humour / copypasta is banter, not abuse or coercion.
+            # Keep only explicit safety labels (real threats/identity hate).
+            keep = {"threat", "identity_hate"}
+            tox_flags = [f for f in tox_flags if f in keep]
+            beh_flags = []
+            rule_flags = [f for f in rule_flags if f in keep]
+            scores = {f: tox.get(f, 0.0) for f in tox_flags}
+        else:
+            for f in tox_flags:
+                scores[f] = tox.get(f, 0.0)
+            for f in beh_flags:
+                scores[f] = (beh or {}).get(f, emo.get("anger", 0.0))
+            for f in rule_flags:
+                scores.setdefault(f, 1.0)
 
         base_flags.append(list(dict.fromkeys(tox_flags + beh_flags + [f for f in rule_flags if f not in SOFT_FLAGS])))
         rule_flags_list.append(rule_flags)
@@ -636,13 +1300,58 @@ def classify(conversation: List[dict]) -> dict:
             "speaker": speakers[s], "start_id": ids[s], "end_id": ids[e], "size": e - s + 1,
         })
 
-    # ---- pass 3: finalise in order (so `reactive` can look at the reply target)
+    # ---- pass 3: finalise in order (so `reactive` can look at the reply target
+    # and rich tone context can look at earlier turns)
     analyzed: List[dict] = []
+    tone_history: List[dict] = []
     for i in range(n):
         hard = base_flags[i]
         soft = [f for f in rule_flags_list[i] if f in SOFT_FLAGS]
         is_playful, is_positive, is_boundary = ctx[i]
-        tone, severity = _determine_tone_and_severity(hard + soft, emo_list[i], is_playful, is_positive, is_boundary)
+        emo = emo_list[i]
+        # Conflict context: was a recent turn flagged or emotionally heated?
+        conflict_context = any(
+            m.get("flagged") or m.get("tone") in ("hostile", "manipulative", "dismissive", "critical", "frustrated")
+            for m in tone_history[-3:]
+        )
+        base_ts = tones.base_tone_scores(
+            texts[i], emo, tox_list[i], beh_list[i], hard, soft, impolite_list[i],
+            is_playful, is_positive, is_boundary,
+        )
+        adj_ts, tone_notes, tone_ctx = tones.apply_context(base_ts, texts[i], tone_history, emo, speakers[i])
+        if shock_humor[i]:
+            # Crude copypasta/shock-humour inside an established warm bond reads
+            # as playful teasing: boost the warm read and damp friction/noise.
+            adj_ts["playful"] = max(adj_ts.get("playful", 0.0), 0.85)
+            adj_ts["teasing"] = max(adj_ts.get("teasing", 0.0), 0.55)
+            for lbl in tones.FRICTION_TONES:
+                if lbl in adj_ts:
+                    adj_ts[lbl] = round(adj_ts[lbl] * 0.2, 4)
+            for lbl in ("neutral", "matter_of_fact"):
+                if lbl in adj_ts:
+                    adj_ts[lbl] = round(adj_ts[lbl] * 0.35, 4)
+            tone_notes.append("friendly_shock_humor_banter")
+        # Post-flagging validation: drop tones that have no support in the text,
+        # flags, context or matching emotion before tone assignment/output/network.
+        validated_ts, tone_validation = tones.validate_tone_scores(
+            adj_ts, texts[i], emo, hard, soft, tone_notes,
+            is_playful=is_playful, is_positive=is_positive, is_boundary=is_boundary,
+        )
+        tone, severity = _determine_tone_and_severity(
+            hard + soft, emo, is_playful, is_positive, is_boundary, validated_ts, conflict_context, texts[i]
+        )
+        validated_tone, tone_adjustment = tones.validate_canonical_tone(
+            tone, validated_ts, hard, soft, emo,
+            is_playful=is_playful, is_positive=is_positive, is_boundary=is_boundary,
+        )
+        if tone_adjustment:
+            tone = validated_tone
+            tone_validation["canonical_adjustment"] = tone_adjustment
+        validation_out = {k: v for k, v in tone_validation.items() if k != "details"}
+        intensity = tones.tone_intensity(validated_ts or adj_ts, texts[i], emo)
+        top = tones.top_tones(
+            validated_ts, k=6, minimum=0.12, details=tone_validation.get("details"),
+        )
 
         r = reply_idx[i]
         target_strong = r is not None and analyzed[r]["flagged"] and (
@@ -653,8 +1362,7 @@ def classify(conversation: List[dict]) -> dict:
         warnings = []
         if non_latin[i]:
             warnings.append("non_latin_script_not_scored")
-        emo = emo_list[i]
-        analyzed.append({
+        item = {
             "id": ids[i],
             "speaker": speakers[i],
             "text": texts[i],
@@ -665,14 +1373,30 @@ def classify(conversation: List[dict]) -> dict:
             "soft_signals": soft,
             "flag_scores": {f: round(scores_list[i].get(f, 1.0), 4) for f in hard + soft},
             "tone": tone,
+            "tone_intensity": intensity,
+            "tones": top,
+            "tone_scores": {k: round(v, 3) for k, v in sorted(validated_ts.items(), key=lambda kv: kv[1], reverse=True) if v >= 0.05},
+            "tone_validation": validation_out,
+            "tone_context": {
+                "prev_message_id": tone_ctx.get("prev_message_id"),
+                "prev_other_id": tone_ctx.get("prev_other_id"),
+                "prev_other_tone": tone_ctx.get("prev_other_tone"),
+                "notes": tone_notes,
+            },
             "severity": severity,
             "reactive": reactive,
             "reply_to": ids[r] if r is not None else None,
             "toxicity": tox_list[i],
+            "impolite": impolite_list[i],
             "behavior": beh_list[i],
             "emotions": {k: v for k, v in sorted(emo.items(), key=lambda kv: kv[1], reverse=True)[:3] if v >= 0.15},
             "rule_flags": rule_flags_list[i],
             "warnings": warnings,
+        }
+        analyzed.append(item)
+        tone_history.append({
+            "id": ids[i], "speaker": speakers[i], "text": texts[i], "tone": tone,
+            "tones": validated_ts, "flagged": bool(hard), "intensity": intensity,
         })
 
     # ---- aggregates
@@ -741,6 +1465,10 @@ def classify(conversation: List[dict]) -> dict:
     else:
         parts.append("No messages were flagged")
 
+    tone_network = tones.build_tone_network(analyzed)
+    speaker_order = list(dict.fromkeys(speakers))
+    ahole_result = ahole.build_ahole_analysis(analyzed, speaker_order, uploader, tone_network)
+
     return {
         "messages": analyzed,
         "speaker_totals": totals,
@@ -749,6 +1477,9 @@ def classify(conversation: List[dict]) -> dict:
         "highlights": highlights,
         "warnings": warnings,
         "summary": "; ".join(parts) + ".",
+        "conversation_context": conversation_context,
+        "tone_network": tone_network,
+        "ahole": ahole_result,
     }
 
 

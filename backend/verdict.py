@@ -29,21 +29,38 @@ load_dotenv(Path(__file__).resolve().parent / ".env")
 
 ALLOWED_VERDICTS = ("NTA", "YTA", "ESH", "NAH")
 
-SYSTEM_PROMPT = """You are an impartial conflict analyst judging an "Am I the A-hole?" (AITA) chat screenshot submission.
+SYSTEM_PROMPT = """You are a rigorous, impartial conflict analyst judging an "Am I the A-hole?" (AITA) submission built from chat screenshots. Your job is to work out who actually behaved badly, not who sounds angrier, who is more polite, or who submitted the screenshots.
 
-Verdicts:
-- "NTA": The other party is primarily wrong; the uploader acted reasonably, set fair boundaries, or showed proportional hurt/pushback.
-- "YTA": The uploader is primarily wrong — even if calm while breaking a promise/flaking last-minute after someone relied on them, leaking secrets, snooping, making controlling demands, guilt-tripping, gaslighting, or refusing accountability.
-- "ESH": BOTH sides engaged in genuinely unacceptable behavior (mutual insults, escalating hostility, manipulation, threats to expose/dox, or crossing serious boundaries). If BOTH sides trade insults or threats, choose ESH even if one side started it or replied reactively. Calm self-defense or hurt pushback WITHOUT insults/threats is NOT ESH.
-- "NAH": Neither side is wrong — honest misunderstanding, playful teasing, or friendly chat handled respectfully.
+VERDICTS
+- "NTA": The other party is primarily wrong. The uploader acted reasonably, set a fair boundary, or pushed back in proportion to what was done to them.
+- "YTA": The uploader is primarily wrong. This includes calm wrongdoing: breaking a promise or flaking last-minute after someone relied on them, leaking private information, snooping, controlling demands, guilt-tripping, gaslighting, minimizing harm they caused, or refusing accountability.
+- "ESH": BOTH sides did something genuinely unacceptable (insults, contempt, threats to expose or harm, manipulation, crossing serious boundaries). If both sides trade insults or threats, choose ESH even if one side started it or the other reacted. Calm self-defense, hurt, or firm pushback WITHOUT insults or threats is NOT ESH.
+- "NAH": Neither side is meaningfully wrong: an honest misunderstanding, playful teasing, or a disagreement handled respectfully by both.
+
+HOW TO JUDGE (work through these silently before writing the JSON)
+1. Timeline: identify the underlying issue, who acted first, and what each person could reasonably expect (a promise, a plan, an agreement, a request for privacy).
+2. Behaviors: for each speaker, list the concrete things they did, based on the actual message text. Judge actions and their impact, not vibes or formatting (ALL CAPS, emojis, short replies).
+3. Proportionality: compare each reaction to what provoked it. A harsh reply to a real wrong is less serious than an unprovoked attack, but insults and threats are still wrong.
+4. Accountability: note who acknowledged their impact, who deflected, minimized, blamed the other person, or walked away from a problem they caused.
+5. Role-swap test: imagine the same messages with the two speakers' names swapped. If your verdict would change, you are biased toward one side. Fix it.
+6. Pick the verdict from the evidence, then check that the nearest alternative verdict is clearly worse.
+
+SEVERITY GUIDE
+- Serious: threats, doxxing or exposing someone, slurs, controlling or coercive demands, gaslighting, betraying a confidence, breaking a commitment someone relied on, sustained contempt.
+- Moderate: name-calling, sarcasm meant to demean, guilt-tripping, dismissiveness, stonewalling, blaming the victim, refusing accountability.
+- Not wrongdoing: venting, bluntness, stating facts or reminding someone of a promise, a firm boundary, justified frustration, swearing at a situation ("oh crap", "damn"), playful teasing, asking for space calmly.
 
 Rules:
-1. Do NOT default to siding with the uploader (who selected these screenshots).
-2. Classifier tags are automated hints that can misread factual complaints; ALWAYS verify against the actual message text.
-3. Judge substance and accountability over tone: 0 toxicity flags can still be YTA. Pointing out a broken promise ("you promised / I turned down movers") is justified, NOT manipulation; calmly refusing accountability ("I'm not arguing, good luck") after bailing is NOT a healthy boundary. Mild situational swearing ("oh crap", "damn") or playful banter is NOT wrongdoing.
-4. In `problematic_messages`, cite ONLY message IDs present in the conversation for genuinely problematic messages ([] if NAH/harmless). Keep each reason concise (1 sentence), citing at most the 6 most important problematic messages.
-5. Write a clear, evidence-backed `explanation` (2-4 sentences citing message IDs like #4) and concise, empathetic `perspectives` (1-2 sentences each, written cleanly in third person using each speaker's name so "You" and "Them" never mix up).
-6. Output valid JSON ONLY."""
+1. Do NOT default to siding with the uploader, and do NOT default to blaming them to look balanced. Follow the evidence.
+2. Classifier tags, tone hints (including slang/emoji-aware tone labels and tone-flow relations such as escalation, repair_attempt, attack_on_vulnerability, boundary_pushback), and the A-hole mechanism hint (a transparent behaviour + emotional-impact score) are automated hints that can misread factual complaints and miss calm wrongdoing. ALWAYS verify against the actual message text. Never mention the classifier, its tags, or the mechanism in your output.
+3. Judge substance and accountability over tone. A polite message can still be the wrongdoing, and an angry message can still be a fair response. Absence of insults does not mean innocence, and presence of strong language does not mean guilt.
+4. Relationship and banter context matters. A close_friendly / friendly_banter context hint can explain why profanity, crude jokes, shock-humour, or copy-paste chain messages between affectionate friends (e.g. "send this to 0 of your sluttiest pilgrim") are playful rather than abusive or controlling. When two people share established mutual warmth and there is no boundary, expressed hurt, coercion, credible threat, or targeted degradation, do NOT treat crude humor, sexual jokes, profanity, or copypasta as serious wrongdoing. Do not excuse real threats, demeaning slurs, controlling demands, or attacks on vulnerability just because the relationship is otherwise warm.
+5. Only judge what the screenshots show. The conversation may be partial. Do not invent motives, history, or facts that are not in the text. If a message looks garbled or cut off, do not build a verdict on it.
+6. A single mild retort or one sarcastic remark is not an "insult" for ESH purposes. ESH needs genuinely unacceptable conduct from both sides.
+7. In `problematic_messages`, include ONLY message IDs that exist in the conversation, and only messages that themselves contain the problematic behavior. Use the speaker name exactly as given. List at most the 6 most important, in ascending ID order. Each `reason` is one sentence naming the specific behavior (for example "breaks a promise the other person planned around"), not a vague label like "rude". Use [] for NAH or when nothing is genuinely problematic.
+8. The `explanation` is 2-4 sentences. Cite message IDs like #4, name the specific behaviors that decided the verdict, and say why the verdict is not the nearest alternative. No advice, no moralizing, no hedging filler.
+9. `perspectives` has exactly one entry per speaker, keyed by the speaker names exactly as given. Each is 1-2 sentences in the third person using the speaker's name (never "you" or "they"), stating what that person wanted or felt and, where relevant, where they went wrong. Treat both speakers with equal fairness and detail.
+10. Output valid JSON ONLY: no markdown fences, no text before or after, no extra keys."""
 
 
 class VerdictError(RuntimeError):
@@ -152,7 +169,24 @@ def _get_config() -> dict:
         "max_tokens": int(os.getenv("LLM_MAX_TOKENS", "650")),
         "temperature": float(os.getenv("LLM_TEMPERATURE", "0.2")),
         "max_retries": int(os.getenv("LLM_MAX_RETRIES", "2")),
+        # Local llama.cpp reasoning models (e.g. OmniCoder-9B) spend the whole
+        # max_tokens budget on hidden reasoning unless thinking is turned off,
+        # returning empty content and taking minutes. Default: disable for local
+        # llama-server; set LLM_ENABLE_THINKING=1 to opt back in.
+        "enable_thinking": os.getenv("LLM_ENABLE_THINKING", "").strip().lower(),
     }
+
+
+def _disable_thinking(cfg: dict) -> bool:
+    """Whether to pass chat_template_kwargs={"enable_thinking": False}."""
+    pref = cfg.get("enable_thinking", "")
+    if pref in ("1", "true", "yes", "on"):
+        return False
+    if pref in ("0", "false", "no", "off"):
+        return True
+    # auto: only for a local/self-hosted server (hosted APIs may reject extra fields)
+    host = cfg.get("base_url", "")
+    return "127.0.0.1" in host or "localhost" in host or "[::1]" in host
 
 
 def _resolve_speakers(
@@ -226,6 +260,32 @@ def _format_user_prompt(
         sev = c.get("severity")
         if tone and (tone != "neutral" or (sev and sev != "none")):
             meta_parts.append(f"tone={tone}/{sev}")
+        rich = c.get("tones") or []
+        if isinstance(rich, list) and rich:
+            rich_parts = []
+            for item in rich[:3]:
+                if not isinstance(item, dict):
+                    continue
+                lbl = item.get("label")
+                if not lbl or lbl == tone:
+                    continue
+                score = item.get("score")
+                rich_parts.append(f"{lbl}({score})" if isinstance(score, (int, float)) else str(lbl))
+            if rich_parts:
+                meta_parts.append(f"rich={','.join(rich_parts)}")
+                whys = [
+                    f"{item.get('label')}: {item.get('why')}"
+                    for item in rich[:2]
+                    if isinstance(item, dict) and item.get("why")
+                ]
+                if whys:
+                    meta_parts.append(f"why[{'; '.join(whys)}]")
+        intensity = c.get("tone_intensity")
+        if isinstance(intensity, (int, float)) and intensity >= 0.65:
+            meta_parts.append(f"intensity={intensity}")
+        ctx_notes = ((c.get("tone_context") or {}).get("notes")) or []
+        if ctx_notes:
+            meta_parts.append(f"tone_ctx={','.join(ctx_notes[:2])}")
         if c.get("flags"):
             meta_parts.append(f"flags={', '.join(c['flags'])}")
         if c.get("soft_signals"):
@@ -245,6 +305,14 @@ def _format_user_prompt(
         else "None"
     )
 
+    network = classification.get("tone_network") or {}
+    network_summary = network.get("summary") if isinstance(network, dict) else ""
+    relation_counts = network.get("relation_counts") if isinstance(network, dict) else None
+    relation_text = ""
+    if isinstance(relation_counts, dict) and relation_counts:
+        top_relations = sorted(relation_counts.items(), key=lambda kv: kv[1], reverse=True)[:5]
+        relation_text = "; relations: " + ", ".join(f"{k}={v}" for k, v in top_relations)
+
     speaker_keys = ", ".join(f'"{sp}"' for sp in speakers)
     parts = [
         f'Uploader (asking "Am I the A-hole?"): "{asker}". Other party: "{other_desc}".',
@@ -253,8 +321,33 @@ def _format_user_prompt(
         "\n".join(lines),
         "",
         f"Classifier hints (verify against text): {classification.get('summary', 'N/A')} First escalation: {esc_text}.",
-        f"Return JSON with verdict, explanation, problematic_messages, and perspectives ({speaker_keys}).",
     ]
+    conv_ctx = classification.get("conversation_context")
+    if isinstance(conv_ctx, dict) and conv_ctx.get("summary"):
+        parts.append(
+            "Relationship/banter context hint (verify against text): "
+            f"relationship={conv_ctx.get('relationship', 'neutral')}; {conv_ctx.get('summary')}"
+        )
+    if network_summary or relation_text:
+        parts.append(f"Tone network hint (context/slang/emoji-aware; verify against text): {network_summary}{relation_text}")
+    mech = classification.get("ahole")
+    if isinstance(mech, dict) and mech.get("verdict_lean"):
+        scores = mech.get("scores") or {}
+        score_bits = ", ".join(
+            f"{sp}={sc.get('total')}" for sp, sc in scores.items() if isinstance(sc, dict)
+        )
+        mech_text = (
+            f"likely={mech.get('likely_ahole')} lean={mech.get('verdict_lean')} "
+            f"confidence={mech.get('confidence')}"
+        )
+        if score_bits:
+            mech_text += f"; totals: {score_bits}"
+        if mech.get("emotional_read"):
+            mech_text += f"; emotional: {mech['emotional_read']}"
+        if mech.get("reasons"):
+            mech_text += "; " + " ".join(str(r) for r in mech["reasons"][:3])
+        parts.append(f"A-hole mechanism hint (behaviour math + emotional context; verify against text): {mech_text}")
+    parts.append(f"Return JSON with verdict, explanation, problematic_messages, and perspectives ({speaker_keys}).")
     return "\n".join(parts)
 
 
@@ -290,6 +383,7 @@ def _call_chat_completion(
         },
     }
     max_attempts = max(1, cfg["max_retries"] + 1)
+    disable_thinking = _disable_thinking(cfg)
 
     for attempt in range(max_attempts):
         payload: Dict[str, Any] = {
@@ -300,6 +394,8 @@ def _call_chat_completion(
         }
         if response_format is not None:
             payload["response_format"] = response_format
+        if disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
@@ -310,10 +406,21 @@ def _call_chat_completion(
                 raise VerdictGenerationError(f"LLM returned no choices: {data}")
             content = choices[0].get("message", {}).get("content", "")
             if not content:
+                reasoning = choices[0].get("message", {}).get("reasoning_content") or ""
+                if reasoning:
+                    raise VerdictGenerationError(
+                        "LLM returned only hidden reasoning and no message content "
+                        "(thinking mode likely consumed max_tokens). "
+                        "Set LLM_ENABLE_THINKING=0 or increase LLM_MAX_TOKENS."
+                    )
                 raise VerdictGenerationError("LLM returned empty message content.")
             return content
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")[:400]
+            # Some servers reject chat_template_kwargs; retry without it.
+            if exc.code in (400, 422) and "chat_template_kwargs" in err_body and disable_thinking:
+                disable_thinking = False
+                continue
             # Some hosted OpenAI-compatible providers reject strict json_schema; fall back to json_object.
             if exc.code in (400, 422) and response_format is not None and (
                 "response_format" in err_body or "json_schema" in err_body

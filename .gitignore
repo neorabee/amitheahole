@@ -5,9 +5,9 @@ __pycache__/
 
 # C extensions
 *.so
-
+guidelines.md
 # Distribution / packaging
-.trial_images/
+trial_images/
 .Python
 build/
 develop-eggs/
